@@ -99,6 +99,25 @@ Airflow LocalExecutor의 스케줄러에서 아래 접속 설정을 사용한다
 
 같은 입력은 결과 내용까지 일치하면 추가 저장 0건으로 끝난다. 결과에 기록된 `input_id`를 재실행의 `expected_input_id`로 넘기면 원본 교체를 감지할 수 있다. 정정 입력을 저장할 때는 `supersedes_input_id`로 현재 버전을 지정하고 이전 행을 보존한다.
 
+### 정산 테이블 소유권과 쓰기 권한
+
+DB 관리자는 로그인할 수 없는 소유자 역할에 정산 전용 스키마와 결과 테이블의 소유권을 부여한다. Airflow는 대상 DB에 이미 접속할 수 있는 쓰기 계정으로 스키마의 `USAGE`와 결과 테이블의 `SELECT`, `INSERT`를 사용한다. 정정도 새 행을 추가해 이전 결과를 보존한다.
+
+기존 결과 테이블의 소유권과 권한을 나누려면 DB 관리자가 대상과 적용 범위를 확인한 뒤 아래 예시의 값을 환경에 맞춰 지정한다.
+
+```sh
+psql -X -d example_settlement_db \
+  -v settlement_database=example_settlement_db \
+  -v settlement_schema=settle_test \
+  -v settlement_owner=example_settlement_owner \
+  -v settlement_writer=example_settlement_writer \
+  -f sql/b1_settlement_writer_access.sql
+```
+
+기본 변경 범위는 정산 전용 스키마와 `b1_settlement_results`다. 기존 쓰기 계정이 DB 소유자이며 해당 DB의 소유권 이전까지 승인된 경우에는 위 명령에 `-v settlement_transfer_database_owner=on`을 추가한다. 이 옵션은 명시한 DB 한 곳의 소유권을 옮기고 해당 계정에 접속 권한을 부여한다. DB 소유자가 쓰기 계정 또는 이미 지정된 소유자 역할이라는 전제가 맞아야 적용된다.
+
+쓰기 계정에 DB나 다른 스키마의 `CREATE`, 또는 결과 변경 권한이 남으면 트랜잭션을 되돌린다. 다른 역할과 `PUBLIC`을 통한 권한도 검사한다. 오류가 나면 기존 권한의 출처와 사용처를 확인한 뒤 관리자와 조정하거나 정산 전용 접속 계정을 사용한다. 적용 전에 대상의 기존 소유자와 권한 목록을 남겨두면 완료 후의 원복에도 사용할 수 있다.
+
 ### 아이맥 검증
 
 Airflow·PyArrow 가상환경에서 `requirements-settlement.txt`를 설치하고, 로컬 PostgreSQL의 `initdb`, `pg_ctl`, `psql`이 있는 디렉터리를 지정한다.
@@ -107,6 +126,6 @@ Airflow·PyArrow 가상환경에서 `requirements-settlement.txt`를 설치하�
 python scripts/verify-local-settlement.py --postgres-bin /path/to/postgresql/bin
 ```
 
-시험은 계약 형식의 로컬 Parquet·manifest·제어 이벤트와 임시 Unix 소켓의 PostgreSQL을 사용한다. Airflow 같은 Run의 재시도, 동일 입력 재실행, 커밋 직후 응답 유실, 영구 장애·해시 불일치, 동시 저장과 정정 버전을 확인하고 임시 폴더에 `settlement-summary.json`을 남긴다.
+시험은 계약 형식의 로컬 Parquet·manifest·제어 이벤트와 임시 Unix 소켓의 PostgreSQL을 사용한다. Airflow 같은 Run의 재시도, 동일 입력 재실행, 커밋 직후 응답 유실, 영구 장애·해시 불일치, 동시 저장과 정정 버전을 확인한다. 별도 시험 DB에서는 권한 분리 후 쓰기 계정으로 저장·재실행·정정을 검증하고 대상 테이블의 DDL과 수정·삭제가 거부되는지 확인한다. 결과는 임시 폴더의 `settlement-summary.json`에 남긴다.
 
 아이맥에서 Airflow CLI로 새 DAG를 직접 불러올 때는 저장소 루트를 `PYTHONPATH`에 포함한다. Dockerfile은 정산 모듈을 DAG 디렉터리와 별도로 복사하고 이미지의 Python 경로에 등록한다.

@@ -76,6 +76,159 @@ def fixture():
     }
 
 
+def verify_writer_access(pg_bin, dsn, result, correction, pending):
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+    from psycopg.errors import InsufficientPrivilege
+
+    from jammy_b1_settlement.store import save_result
+
+    database = "b1_role_rehearsal"
+    writer = "b1_test_writer"
+    owner = "b1_test_owner"
+    admin_dsn = make_conninfo(dsn, dbname=database)
+    writer_dsn = make_conninfo(admin_dsn, user=writer)
+    psql = str(pg_bin / "psql")
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute("CREATE ROLE b1_test_writer LOGIN")
+        admin.execute("CREATE DATABASE b1_role_rehearsal")
+        admin.execute("GRANT CREATE ON DATABASE b1_role_rehearsal TO b1_test_writer")
+    subprocess.run([
+        psql, "-X", writer_dsn, "-v", "ON_ERROR_STOP=1", "-v", "settlement_schema=settle_test",
+        "-f", str(PROJECT / "sql/b1_settlement_results.sql"),
+    ], check=True, stdout=subprocess.DEVNULL)
+    with psycopg.connect(admin_dsn) as admin:
+        admin.execute("""
+            CREATE SCHEMA unrelated;
+            CREATE TABLE unrelated.untouched (marker text);
+            INSERT INTO unrelated.untouched VALUES ('keep');
+            GRANT CREATE ON SCHEMA unrelated TO PUBLIC;
+        """)
+    migration = [
+        psql, "-X", admin_dsn, "-v", f"settlement_database={database}", "-v", "settlement_schema=settle_test",
+        "-v", f"settlement_owner={owner}", "-v", f"settlement_writer={writer}",
+        "-f", str(PROJECT / "sql/b1_settlement_writer_access.sql"),
+    ]
+    wrong_database = subprocess.run(
+        [*migration, "-v", "settlement_database=postgres"], capture_output=True, text=True,
+    )
+    assert wrong_database.returncode != 0 and "specified settlement database" in wrong_database.stderr
+    database_create = subprocess.run(migration, capture_output=True, text=True)
+    assert database_create.returncode != 0 and "still has database CREATE" in database_create.stderr
+    with psycopg.connect(admin_dsn) as admin:
+        admin.execute("REVOKE CREATE ON DATABASE b1_role_rehearsal FROM b1_test_writer")
+        database_state = admin.execute(
+            "SELECT datdba::regrole::text, datacl::text FROM pg_database WHERE datname = current_database()"
+        ).fetchone()
+    inherited = subprocess.run(migration, capture_output=True, text=True)
+    assert inherited.returncode != 0 and "CREATE on schema unrelated" in inherited.stderr
+    with psycopg.connect(admin_dsn) as admin:
+        assert admin.execute(
+            "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'settle_test'"
+        ).fetchone()[0] == writer
+        assert admin.execute(
+            "SELECT relowner::regrole::text FROM pg_class WHERE oid = 'settle_test.b1_settlement_results'::regclass"
+        ).fetchone()[0] == writer
+        assert not admin.execute("SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = %s)", (owner,)).fetchone()[0]
+        admin.execute("REVOKE CREATE ON SCHEMA unrelated FROM PUBLIC")
+    subprocess.run(migration, check=True, stdout=subprocess.DEVNULL)
+
+    with patch.dict(os.environ, {"B1_SETTLEMENT_DSN": writer_dsn, "B1_SETTLEMENT_SCHEMA": "settle_test"}):
+        inserted = [
+            save_result(result, None, "writer-first"),
+            save_result(result, None, "writer-replay"),
+            save_result(correction, result["input_id"], "writer-correction"),
+        ]
+    assert inserted == [1, 0, 1]
+    table = "settle_test.b1_settlement_results"
+    forbidden = {
+        "create_schema": "CREATE SCHEMA forbidden",
+        "create_table": "CREATE TABLE settle_test.forbidden (id integer)",
+        "alter": f"ALTER TABLE {table} ADD COLUMN forbidden text",
+        "drop": f"DROP TABLE {table}",
+        "update": f"UPDATE {table} SET first_run_id = 'forbidden' WHERE false",
+        "delete": f"DELETE FROM {table} WHERE false",
+        "truncate": f"TRUNCATE {table}",
+    }
+    with psycopg.connect(writer_dsn, autocommit=True) as login:
+        assert login.execute("SELECT current_user").fetchone()[0] == writer
+        assert login.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
+        for action, statement in forbidden.items():
+            try:
+                login.execute(statement)
+            except InsufficientPrivilege:
+                continue
+            raise AssertionError(f"Writer unexpectedly allowed to {action}")
+    with psycopg.connect(admin_dsn) as admin:
+        admin.execute("GRANT pg_write_all_data TO b1_test_writer WITH INHERIT FALSE")
+        assert not admin.execute("SELECT has_table_privilege(%s, %s, 'UPDATE')", (writer, table)).fetchone()[0]
+    set_role = subprocess.run(migration, capture_output=True, text=True)
+    assert set_role.returncode != 0 and "pg_write_all_data retains elevated result privileges" in set_role.stderr
+    with psycopg.connect(admin_dsn) as admin:
+        admin.execute("REVOKE pg_write_all_data FROM b1_test_writer")
+    subprocess.run(migration, check=True, stdout=subprocess.DEVNULL)
+    with psycopg.connect(admin_dsn) as admin:
+        owners = admin.execute("""
+            SELECT n.nspowner::regrole::text, c.relowner::regrole::text
+            FROM pg_namespace n
+            JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'b1_settlement_results'
+            WHERE n.nspname = 'settle_test'
+        """).fetchone()
+        assert owners == (owner, owner)
+        assert admin.execute(
+            "SELECT datdba::regrole::text, datacl::text FROM pg_database WHERE datname = current_database()"
+        ).fetchone() == database_state
+        assert admin.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname = %s", (owner,)).fetchone() == (False,)
+        assert admin.execute("SELECT marker FROM unrelated.untouched").fetchall() == [("keep",)]
+        assert admin.execute(
+            "SELECT relowner::regrole::text FROM pg_class WHERE oid = 'unrelated.untouched'::regclass"
+        ).fetchone()[0] == "postgres"
+        assert admin.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
+
+    transfer = [*migration, "-v", "settlement_transfer_database_owner=on"]
+    unexpected_owner = subprocess.run(transfer, capture_output=True, text=True)
+    assert unexpected_owner.returncode != 0 and "Database owner is neither" in unexpected_owner.stderr
+    with psycopg.connect(admin_dsn) as admin:
+        admin.execute("ALTER DATABASE b1_role_rehearsal OWNER TO b1_test_writer")
+        admin.execute("ALTER SCHEMA settle_test OWNER TO b1_test_writer")
+        admin.execute("ALTER TABLE settle_test.b1_settlement_results OWNER TO b1_test_writer")
+        admin.execute("GRANT CREATE ON SCHEMA unrelated TO PUBLIC")
+    default_scope = subprocess.run(migration, capture_output=True, text=True)
+    assert default_scope.returncode != 0 and "Writer owns the database" in default_scope.stderr
+    unsafe_transfer = subprocess.run(transfer, capture_output=True, text=True)
+    assert unsafe_transfer.returncode != 0 and "CREATE on schema unrelated" in unsafe_transfer.stderr
+    with psycopg.connect(admin_dsn) as admin:
+        assert admin.execute(
+            "SELECT datdba::regrole::text FROM pg_database WHERE datname = current_database()"
+        ).fetchone() == (writer,)
+        admin.execute("REVOKE CREATE ON SCHEMA unrelated FROM PUBLIC")
+    subprocess.run(transfer, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(transfer, check=True, stdout=subprocess.DEVNULL)
+    with psycopg.connect(writer_dsn) as login:
+        assert login.execute("""
+            SELECT datdba::regrole::text, has_database_privilege(oid, 'CREATE'),
+                   has_schema_privilege('public', 'CREATE')
+            FROM pg_database WHERE datname = current_database()
+        """).fetchone() == (owner, False, False)
+        assert login.execute(f"SELECT count(*) FROM {table}").fetchone() == (2,)
+    with patch.dict(os.environ, {"B1_SETTLEMENT_DSN": writer_dsn, "B1_SETTLEMENT_SCHEMA": "settle_test"}):
+        after_transfer = [
+            save_result(pending, correction["input_id"], "writer-insert-after-owner-transfer"),
+            save_result(pending, correction["input_id"], "writer-replay-after-owner-transfer"),
+        ]
+    assert after_transfer == [1, 0]
+    return {
+        "owner": owner, "owner_can_login": False, "writer": writer, "insertions": inserted,
+        "stored_versions": 2, "denied": list(forbidden), "reapply_preserved_rows": True,
+        "unrelated_table_unchanged": True, "wrong_database_rejected": True, "inherited_create_rolled_back": True,
+        "database_owner_and_acl_unchanged": True, "database_create_rejected": True, "set_role_rejected": True,
+        "database_owner_transfer": {
+            "opt_in_required": True, "unexpected_owner_rejected": True, "inherited_create_rolled_back": True,
+            "owner_changed": True, "writer_database_and_public_create_removed": True, "insertions": after_transfer,
+        },
+    }
+
+
 def verify(root, pg_bin, dsn):
     import psycopg
     from psycopg import sql
@@ -258,6 +411,7 @@ def verify(root, pg_bin, dsn):
         "explicit_correction": True, "stored_versions": 2, "pending_without_baseline": True,
         "server_version": version, "pg_secret_environment": {"insertions": [1, 0], "decision": "pending"},
     }
+    observations["writer_access"] = verify_writer_access(pg_bin, dsn, result, correction, pending)
     report = root / "settlement-summary.json"
     report.write_text(json.dumps(observations, indent=2) + "\n")
     print(f"Evidence: {report}")
