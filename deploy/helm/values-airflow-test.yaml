@@ -1,0 +1,103 @@
+# Official Apache Airflow chart 1.22.0, release airflow-b1, namespace airflow-test.
+# The namespace bootstrap Secret is provisioned separately.
+airflowVersion: "3.2.2"
+defaultAirflowTag: "3.2.2"
+executor: LocalExecutor
+
+rbac:
+  create: false
+
+nodeSelector:
+  jammy.io/airflow: "true"
+
+config:
+  core:
+    parallelism: 1
+    max_active_runs_per_dag: 1
+
+data:
+  metadataSecretName: example-airflow-bootstrap
+fernetKeySecretName: example-airflow-bootstrap
+apiSecretKeySecretName: example-airflow-bootstrap
+jwtSecretName: example-airflow-bootstrap
+
+redis:
+  enabled: false
+statsd:
+  enabled: false
+triggerer:
+  enabled: false
+networkPolicies:
+  enabled: false
+
+apiServer:
+  service:
+    type: ClusterIP
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: 750m, memory: 1Gi}
+
+scheduler:
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {cpu: 1500m, memory: 2Gi}
+  logGroomerSidecar:
+    enabled: false
+
+dagProcessor:
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: 750m, memory: 1Gi}
+  logGroomerSidecar:
+    enabled: false
+
+migrateDatabaseJob:
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: 500m, memory: 1Gi}
+
+createUserJob:
+  args:
+    - bash
+    - -ec
+    - >-
+      exec airflow users create --username example-admin --firstname B1
+      --lastname Airflow --role Admin --email b1-airflow-admin@example.com
+      --password "$B1_AIRFLOW_UI_PASSWORD"
+  env:
+    - name: B1_AIRFLOW_UI_PASSWORD
+      valueFrom:
+        secretKeyRef:
+          name: example-airflow-bootstrap
+          key: ui-admin-password
+  resources:
+    requests: {cpu: 150m, memory: 384Mi}
+    limits: {cpu: 400m, memory: 768Mi}
+
+postgresql:
+  enabled: true
+  fullnameOverride: airflow-b1-postgresql
+  auth:
+    enablePostgresUser: false
+    postgresPassword: ""
+    username: airflow
+    database: airflow
+    existingSecret: example-airflow-bootstrap
+    secretKeys:
+      userPasswordKey: postgres-app-password
+  primary:
+    nodeSelector:
+      jammy.io/airflow: "true"
+    resources:
+      requests: {cpu: 300m, memory: 512Mi}
+      limits: {cpu: 750m, memory: 1Gi}
+    persistence:
+      storageClass: local-path
+      size: 8Gi
+
+# Chart 1.22.0 reuses these settings for LocalExecutor scheduler logs.
+workers:
+  celery:
+    persistence:
+      storageClassName: local-path
+      size: 4Gi
