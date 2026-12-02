@@ -2,6 +2,18 @@ name: Publish Airflow image
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-airflow-image.yml'
+      - '.dockerignore'
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'requirements-settlement.txt'
+      - 'dags/**'
+      - 'jammy_b1_settlement/**'
+      - 'tools/**'
+      - 'fixtures/synthetic/**'
 
 permissions:
   contents: read
@@ -14,7 +26,7 @@ jobs:
   publish:
     if: github.repository == 'cloud4-final/jammy-airflow' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    concurrency: publish-airflow-image
+    concurrency: publish-airflow-image-${{ github.sha }}
     timeout-minutes: 30
     defaults:
       run:
