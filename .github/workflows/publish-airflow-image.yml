@@ -1,0 +1,73 @@
+name: Publish Airflow image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/cloud4-final/jammy-airflow
+
+jobs:
+  publish:
+    if: github.repository == 'cloud4-final/jammy-airflow' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    concurrency: publish-airflow-image
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the release commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Build the Linux amd64 image
+        run: |
+          docker buildx build --load --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "${IMAGE}:sha-${GITHUB_SHA}" .
+
+      - name: Verify the image and DAG imports
+        run: |
+          docker run --rm -i --network none --platform linux/amd64 --entrypoint bash \
+            "${IMAGE}:sha-${GITHUB_SHA}" -eu -s <<'CHECK_IMAGE'
+          python -m pip check
+          node --version
+          python - <<'PY'
+          import pyarrow.parquet
+          from airflow.dag_processing.dagbag import DagBag
+
+          bag = DagBag(dag_folder="/opt/airflow/dags", include_examples=False)
+          if bag.import_errors:
+              raise SystemExit(bag.import_errors)
+          expected = {"b1_replay_smoke", "b1_settlement"}
+          missing = expected.difference(bag.dags)
+          if missing:
+              raise SystemExit(f"Missing DAGs: {sorted(missing)}")
+          print(f"DAGs: {', '.join(sorted(expected))}")
+          PY
+          CHECK_IMAGE
+
+      - name: Publish to GHCR and record the digest
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          image_tag="${IMAGE}:sha-${GITHUB_SHA}"
+          docker push "$image_tag"
+          digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image_tag")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'Invalid registry digest for %s: %s\n' "$image_tag" "$digest" >&2
+            exit 1
+          fi
+          {
+            printf '### B1 Airflow image\n\n'
+            printf -- '- Commit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- Published tag: `%s`\n' "$image_tag"
+            printf -- '- Helm image reference: `%s@%s`\n' "$IMAGE" "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
