@@ -1,0 +1,275 @@
+"""Reconcile one solar asset and one instruction using a sealed UTC hour."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import re
+
+
+class SettlementError(Exception):
+    def __init__(self, code, reason):
+        self.code = code
+        super().__init__(reason)
+
+
+class Blocked(SettlementError):
+    """Invalid input or configuration that needs a correction."""
+
+
+class Retryable(SettlementError):
+    """A dependency can become ready without changing the input."""
+
+
+def timestamp(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("timestamp must include a time zone")
+    return value.astimezone(timezone.utc)
+
+
+def utc(value):
+    return timestamp(value).isoformat().replace("+00:00", "Z")
+
+
+def nonempty(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("a nonempty string is required")
+    return value
+
+
+def kw(value):
+    number = Decimal(str(value))
+    if not number.is_finite() or number < 0:
+        raise ValueError("power and reduction must be finite and nonnegative")
+    return number
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def input_version(value):
+    if value is not None and (
+        not isinstance(value, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", value)
+    ):
+        raise ValueError("input version must have the form sha256:<64 hex characters>")
+    return value
+
+
+@dataclass(frozen=True)
+class WindowRequest:
+    hour: datetime
+    instruction_id: str
+    asset_id: str
+    seal_keys: tuple
+    history_refs: tuple
+    baseline_kw: Decimal | None
+    baseline_reference: str | None
+    sample_period_seconds: int | None
+    expected_input_id: str | None
+    supersedes_input_id: str | None
+
+    @property
+    def hour_end(self):
+        return self.hour + timedelta(hours=1)
+
+    @classmethod
+    def from_conf(cls, conf):
+        try:
+            hour = timestamp(conf["hour"])
+            if hour.minute or hour.second or hour.microsecond:
+                raise ValueError("hour must be aligned to a UTC hour boundary")
+            keys = conf["seal_keys"]
+            if not isinstance(keys, list) or not keys:
+                raise ValueError("provide at least one sealed manifest key")
+            hour_path = hour.strftime("raw/profile=solar/dt=%Y-%m-%d/hour=%H")
+            for key in keys:
+                parts = nonempty(key).split("/")
+                if (
+                    any(part in ("", ".", "..") for part in parts)
+                    or "/".join(parts[-5:-1]) != hour_path
+                    or not re.fullmatch(r"_SEALED-[^/]+\.json", parts[-1])
+                ):
+                    raise ValueError("seal_keys must point to solar seal files for the chosen hour")
+            if len(set(keys)) != len(keys):
+                raise ValueError("seal_keys contains a duplicate")
+
+            refs = conf["history_refs"]
+            if not isinstance(refs, list) or not refs:
+                raise ValueError("provide JetStream stream and sequence references")
+            sources = set()
+            for ref in refs:
+                stream = nonempty(ref["stream"])
+                sequences = ref["sequences"]
+                if not re.fullmatch(r"[A-Za-z0-9_-]+", stream) or not isinstance(sequences, list) or not sequences:
+                    raise ValueError("each stream needs at least one sequence")
+                for sequence in sequences:
+                    if type(sequence) is not int or sequence <= 0:
+                        raise ValueError("JetStream sequences must be positive integers")
+                    sources.add((stream, sequence))
+
+            baseline = conf.get("baseline_kw")
+            reference = conf.get("baseline_reference")
+            if (baseline is None) != (reference is None):
+                raise ValueError("baseline_kw and baseline_reference must be supplied together")
+            period = conf.get("sample_period_seconds")
+            if period is not None and (type(period) is not int or not 1 <= period <= 3600):
+                raise ValueError("sample_period_seconds must be an integer from 1 to 3600")
+            return cls(
+                hour, nonempty(conf["instruction_id"]), nonempty(conf["asset_id"]),
+                tuple(sorted(keys)), tuple(sorted(sources)),
+                kw(baseline) if baseline is not None else None,
+                nonempty(reference) if reference is not None else None, period,
+                input_version(conf.get("expected_input_id")),
+                input_version(conf.get("supersedes_input_id")),
+            )
+        except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError) as error:
+            raise Blocked("invalid_run_configuration", f"Invalid settlement run configuration: {error}") from None
+
+
+def select_control(request, events):
+    try:
+        unique = {}
+        for event in events:
+            if type(event["schema_version"]) is not int or event["schema_version"] != 1:
+                raise ValueError("unsupported control event version")
+            event_id = nonempty(event["event_id"])
+            if event_id in unique and unique[event_id] != event:
+                raise ValueError("conflicting copies of the same control event")
+            unique[event_id] = event
+
+        received = set()
+        commands = set()
+        allocated = set()
+        for event in unique.values():
+            if event["instruction_id"] != request.instruction_id:
+                continue
+            data = event["data"]
+            if event["event_type"] == "instruction.received":
+                received.add((timestamp(data["valid_from"]), timestamp(data["valid_until"]), data["status"]))
+            elif event["event_type"] == "instruction.allocated":
+                for command in data["commands"]:
+                    if command["asset_id"] == request.asset_id:
+                        allocated.add((nonempty(command["command_id"]), kw(command["reduction_kw"])))
+            elif event["event_type"] == "command.result" and data["asset_id"] == request.asset_id:
+                sent_at = data["sent_at"]
+                acked_at = data["acked_at"]
+                commands.add((
+                    nonempty(data["command_id"]), kw(data["reduction_kw"]), data["status"],
+                    timestamp(sent_at) if sent_at is not None else None,
+                    timestamp(acked_at) if acked_at is not None else None,
+                ))
+
+        if not received or not commands:
+            raise Retryable("control_history_unavailable", "The selected references lack the instruction or command result")
+        if len(received) != 1 or len({command[0] for command in commands}) != 1:
+            raise ValueError("conflicting instructions or multiple commands for the selected asset")
+        start, end, status = next(iter(received))
+        if status != "accepted" or not request.hour <= start < end <= request.hour_end:
+            raise ValueError("select an accepted instruction contained in the sealed hour")
+
+        acknowledged = {command for command in commands if command[2] == "acked"}
+        final = acknowledged or commands
+        if len(final) != 1:
+            raise ValueError("conflicting final command results")
+        command_id, reduction, ack_status, sent_at, acked_at = next(iter(final))
+        if ack_status not in {"acked", "timeout", "stale_epoch", "error"}:
+            raise ValueError("unknown command result status")
+        if ack_status == "acked" and (sent_at is None or acked_at is None or acked_at < sent_at):
+            raise ValueError("ACK timestamps are inconsistent")
+        if allocated and allocated != {(command_id, reduction)}:
+            raise ValueError("allocation differs from the final command")
+
+        event_hashes = {key: sha256(canonical_json(event).encode()) for key, event in unique.items()}
+        return (start, end, command_id, reduction, ack_status, sent_at, acked_at), event_hashes
+    except (KeyError, ValueError, TypeError, AttributeError, InvalidOperation, OverflowError) as error:
+        raise Blocked("invalid_control_history", f"Invalid control history: {error}") from None
+
+
+def covers_window(times, start, end, period):
+    if not times or period is None:
+        return False
+    step = timedelta(seconds=period)
+    return (
+        times[0] - start < step
+        and end - times[-1] <= step
+        and all(later - earlier <= step for earlier, later in zip(times, times[1:]))
+    )
+
+
+def reconcile(request, events, readings, seal_hashes, files):
+    control, event_hashes = select_control(request, events)
+    start, end, command_id, reduction, ack_status, sent_at, acked_at = control
+    effective_from = max(start, sent_at) if sent_at is not None else None
+    samples = sorted(
+        (instant, value) for instant, value in readings
+        if effective_from is not None and effective_from <= instant < end
+    )
+    count = len(samples)
+    average = sum(value for _, value in samples) / count if count else None
+    baseline = request.baseline_kw
+    measured_reduction = baseline - average if average is not None and baseline is not None else None
+
+    reason = None
+    if ack_status != "acked":
+        reason = "command_not_acknowledged"
+    elif effective_from >= end:
+        reason = "empty_effective_window"
+    elif acked_at >= end:
+        reason = "ack_after_window"
+    elif not count:
+        reason = "missing_metering"
+    elif baseline is None:
+        reason = "baseline_reference_missing"
+    elif reduction > baseline:
+        reason = "reduction_exceeds_baseline"
+    elif request.sample_period_seconds is None:
+        reason = "measurement_cadence_missing"
+    elif not covers_window([instant for instant, _ in samples], effective_from, end, request.sample_period_seconds):
+        reason = "incomplete_metering"
+
+    inputs = {
+        "calculation_version": "solar-mean-v1",
+        "hour": utc(request.hour),
+        "instruction_id": request.instruction_id,
+        "asset_id": request.asset_id,
+        "seal_sha256": seal_hashes,
+        "parquet_sha256": files,
+        "history_refs": [list(ref) for ref in request.history_refs],
+        "control_event_sha256": event_hashes,
+        "baseline_kw": format(baseline.normalize(), "f") if baseline is not None else None,
+        "baseline_reference": request.baseline_reference,
+        "sample_period_seconds": request.sample_period_seconds,
+    }
+    identifier = "sha256:" + sha256(canonical_json(inputs).encode())
+    if request.expected_input_id is not None and identifier != request.expected_input_id:
+        raise Blocked("input_version_changed", "The sealed files or selected history differ from the expected input version")
+
+    return {
+        "instruction_id": request.instruction_id,
+        "asset_id": request.asset_id,
+        "valid_from": utc(start),
+        "valid_until": utc(end),
+        "input_id": identifier,
+        "command_id": command_id,
+        "effective_from": utc(effective_from) if effective_from is not None else None,
+        "sealed_hour": utc(request.hour),
+        "decision": "pending" if reason else ("compliant" if measured_reduction >= reduction else "non_compliant"),
+        "details": {
+            "reason": reason,
+            "inputs": inputs,
+            "ack_status": ack_status,
+            "acked_at": utc(acked_at) if acked_at else None,
+            "requested_reduction_kw": str(reduction),
+            "observed_average_kw": str(average) if average is not None else None,
+            "observed_reduction_kw": str(measured_reduction) if measured_reduction is not None else None,
+            "meter_count": count,
+        },
+    }

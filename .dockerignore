@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+.env
+.env.*
+__pycache__
+**/__pycache__
+*.sqlite
+*.db
+*.log
+*.kubeconfig
+*.pem
+*.key
+**/*.local.yaml
+**/*.local.yml
+evidence-local

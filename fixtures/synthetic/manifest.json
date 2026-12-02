@@ -1,0 +1,17 @@
+{
+  "window": {
+    "start": "2025-06-13T00:00:00+00:00",
+    "end": "2025-06-13T01:00:00+00:00"
+  },
+  "operating_history_version": "fixture-history-v1",
+  "files": [
+    {
+      "path": "metering.parquet",
+      "sha256": "36a413217404dea8fb2d05d87ebe44102b054f5b62c64462d6105fd2ae4b940e"
+    },
+    {
+      "path": "operating-history.json",
+      "sha256": "2c8416bd45da7d9c2f49c2fd60004d0320d0f349327f315f06d4f3df488dc436"
+    }
+  ]
+}

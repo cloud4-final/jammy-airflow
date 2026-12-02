@@ -1,0 +1,17 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+*.kubeconfig
+kubeconfig
+*.pem
+*.key
+*.local.yaml
+*.local.yml
+evidence-local/

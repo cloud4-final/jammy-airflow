@@ -1,0 +1,5 @@
+# Image reference for local Helm rendering. Set an approved repository and digest for deployment.
+images:
+  airflow:
+    repository: registry.example.invalid/jammy/airflow
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

@@ -1,0 +1,17 @@
+{
+  "version": "fixture-history-v1",
+  "instructions": [
+    {
+      "plant_id": "pv-fixture-01",
+      "instruction_id": "fixture-limit-01",
+      "ack_received": true,
+      "max_average_kw": 10
+    },
+    {
+      "plant_id": "pv-fixture-02",
+      "instruction_id": "fixture-limit-01",
+      "ack_received": true,
+      "max_average_kw": 10
+    }
+  ]
+}
