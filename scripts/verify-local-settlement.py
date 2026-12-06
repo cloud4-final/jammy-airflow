@@ -1,6 +1,7 @@
 """Exercise the B1 DAG on in-memory source fixtures and an isolated PostgreSQL server."""
 
 import argparse
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -10,7 +11,9 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import mkdtemp
+from time import monotonic, sleep
 from unittest.mock import patch
+from uuid import NAMESPACE_URL, uuid5
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -74,6 +77,14 @@ def fixture():
         METER.removesuffix(".parquet") + ".manifest.json": json.dumps(manifest).encode(),
         METER: content,
     }
+
+
+def canonical_history_events(events):
+    return [
+        {**event, "event_id": str(uuid5(NAMESPACE_URL, event["event_id"])), "site_id": "jammy-a",
+         "occurred_at": HOUR.isoformat()}
+        for event in events
+    ]
 
 
 def verify_writer_access(pg_bin, dsn, result, correction, pending):
@@ -229,12 +240,339 @@ def verify_writer_access(pg_bin, dsn, result, correction, pending):
     }
 
 
-def verify(root, pg_bin, dsn):
+def verify_history_access(pg_bin, dsn):
     import psycopg
-    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+    from psycopg.errors import InsufficientPrivilege
+
+    with psycopg.connect(dsn) as admin:
+        admin.execute("""
+            CREATE ROLE control_ingest_trial_writer LOGIN;
+            CREATE ROLE control_ingest_trial_reader LOGIN;
+            CREATE ROLE control_ingest_trial_inherited NOLOGIN;
+            CREATE SCHEMA prior_settlement;
+            CREATE TABLE prior_settlement.b1_settlement_results (id integer PRIMARY KEY);
+            GRANT USAGE ON SCHEMA prior_settlement TO control_ingest_trial_reader;
+            GRANT SELECT, INSERT ON prior_settlement.b1_settlement_results TO control_ingest_trial_reader;
+        """)
+    command = [
+        str(pg_bin / "psql"), "-X", dsn, "-v", "ON_ERROR_STOP=1", "-v", "history_schema=control_ingest_trial",
+        "-v", "history_writer=control_ingest_trial_writer", "-v", "history_reader=control_ingest_trial_reader",
+        "-f", str(PROJECT / "sql/b1_control_history_access.sql"),
+    ]
+
+    def migrate(database):
+        return subprocess.run([*command, "-v", f"history_database={database}"], capture_output=True, text=True)
+
+    wrong_target = migrate("incorrect_database")
+    assert wrong_target.returncode != 0 and "designated B1 history database" in wrong_target.stderr
+    for _ in range(2):
+        result = migrate("postgres")
+        assert result.returncode == 0, result.stderr
+
+    reader = make_conninfo(dsn, user="control_ingest_trial_reader")
+    writer = make_conninfo(dsn, user="control_ingest_trial_writer")
+    with psycopg.connect(reader) as connection:
+        for table in ("b1_control_events", "b1_control_event_refs"):
+            connection.execute(f"SELECT count(*) FROM control_ingest_trial.{table}")
+        connection.execute("INSERT INTO prior_settlement.b1_settlement_results VALUES (1)")
+    for role, query in (
+        (reader, "SELECT count(*) FROM control_ingest_trial.b1_control_event_quarantine"),
+        (reader, "INSERT INTO control_ingest_trial.b1_control_events DEFAULT VALUES"),
+        (writer, "DELETE FROM control_ingest_trial.b1_control_events"),
+        (writer, "UPDATE control_ingest_trial.b1_control_event_quarantine SET payload = payload"),
+    ):
+        try:
+            with psycopg.connect(role) as connection:
+                connection.execute(query)
+        except InsufficientPrivilege:
+            pass
+        else:
+            raise AssertionError(f"Unexpected privilege for {query}")
+
+    with psycopg.connect(dsn) as admin:
+        admin.execute("""
+            GRANT SELECT ON control_ingest_trial.b1_control_event_quarantine TO control_ingest_trial_inherited;
+            GRANT control_ingest_trial_inherited TO control_ingest_trial_reader;
+        """)
+    try:
+        inherited = migrate("postgres")
+        assert inherited.returncode != 0 and "Reader has unexpected access" in inherited.stderr
+    finally:
+        with psycopg.connect(dsn) as admin:
+            admin.execute("REVOKE control_ingest_trial_inherited FROM control_ingest_trial_reader")
+    with psycopg.connect(reader) as connection:
+        assert connection.execute("SELECT id FROM prior_settlement.b1_settlement_results").fetchall() == [(1,)]
+    return make_conninfo(writer, options="-c lock_timeout=150ms")
+
+
+def verify_control_ingest(root, pg_bin, dsn, nats_server, events):
+    """Exercise the real pull and ACK protocol without a team server or account."""
+    import nats
+    from nats.aio.msg import Msg
+    from nats.errors import TimeoutError as NatsTimeout
+    from nats.js.api import AckPolicy, ConsumerConfig
+    import psycopg
+
+    from b1_control_history import b1_control_history
+    from jammy_b1_settlement import history_ingest
+    from jammy_b1_settlement.history_ingest import archive_pending_history
+    from jammy_b1_settlement.settlement import Retryable, canonical_json, sha256
+
+    schema = "control_ingest_trial"
+    outage_hold_seconds = 3
+    with psycopg.connect(dsn) as admin:
+        admin.execute("CREATE SCHEMA control_ingest_trial")
+    subprocess.run([
+        str(pg_bin / "psql"), "-X", dsn, "-v", "ON_ERROR_STOP=1", "-v", f"history_schema={schema}",
+        "-f", str(PROJECT / "sql/b1_control_history.sql"),
+        "-f", str(PROJECT / "sql/b1_control_history_quarantine.sql"),
+    ], check=True, stdout=subprocess.DEVNULL)
+    writer = verify_history_access(pg_bin, dsn)
+    consumers = {"evt-instruction": "trial-instructions", "evt-status": "trial-status"}
+    permissions = [
+        subject for stream, consumer in consumers.items() for subject in (
+            f"$JS.API.CONSUMER.INFO.{stream}.{consumer}", f"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}",
+            f"$JS.ACK.{stream}.{consumer}.>",
+        )
+    ]
+    config = root / "nats-trial.conf"
+    config.write_text(f"""authorization {{
+      users: [
+        {{user: trial-admin, password: local-admin}},
+        {{user: trial-writer, password: local-writer, permissions: {{
+          publish: {{allow: {json.dumps(permissions)}}}, subscribe: {{allow: [\"_INBOX.>\"]}}
+        }}}}
+      ]
+    }}
+    """)
+
+    async def broker(action, *args):
+        client = await nats.connect(f"nats://trial-admin:local-admin@127.0.0.1:{port}", allow_reconnect=False)
+        try:
+            return await action(client.jetstream(), *args)
+        finally:
+            await client.close()
+
+    async def seed(js):
+        for stream, consumer in consumers.items():
+            await js.add_stream(name=stream, subjects=[f"trial.{stream}"])
+            await js.add_consumer(stream, ConsumerConfig(
+                durable_name=consumer, ack_policy=AckPolicy.EXPLICIT, ack_wait=1,
+            ))
+        await publish(js, "evt-instruction", events[0])
+        await publish(js, "evt-instruction", events[0])
+        await publish(js, "evt-status", events[1])
+
+    async def publish(js, stream, event):
+        payload = event if isinstance(event, bytes) else canonical_json(event).encode()
+        return (await js.publish(f"trial.{stream}", payload)).seq
+
+    async def pending(js, stream):
+        info = await js.consumer_info(stream, consumers[stream])
+        return info.num_ack_pending, info.num_pending, info.ack_floor.stream_seq
+
+    def rows():
+        with psycopg.connect(dsn) as db:
+            return db.execute("""
+                SELECT (SELECT count(*) FROM control_ingest_trial.b1_control_events),
+                       (SELECT count(*) FROM control_ingest_trial.b1_control_event_refs),
+                       (SELECT count(*) FROM control_ingest_trial.b1_control_event_quarantine)
+            """).fetchone()
+
+    def assert_failure(error_type, code):
+        try:
+            archive_pending_history()
+        except error_type as failure:
+            assert failure.code == code, (failure.code, code)
+        else:
+            raise AssertionError(f"Expected {code}")
+
+    log = root / "nats-trial.log"
+    with log.open("wb") as output, subprocess.Popen([
+        str(nats_server), "-c", str(config), "-a", "127.0.0.1", "-p", "-1", "-js", "-sd", str(root / "nats"),
+    ], stdout=output, stderr=output) as server:
+        try:
+            deadline = monotonic() + 8
+            while monotonic() < deadline and server.poll() is None:
+                current = log.read_text()
+                address = next((line for line in current.splitlines() if "Listening for client connections on 127.0.0.1:" in line), None)
+                if address and "Server is ready" in current:
+                    port = int(address.rsplit(":", 1)[1])
+                    break
+                sleep(0.05)
+            else:
+                raise RuntimeError(f"Local NATS server did not start. See {log}")
+
+            with patch.dict(os.environ, {
+                "B1_CONTROL_HISTORY_NATS_URL": f"nats://trial-writer:local-writer@127.0.0.1:{port}",
+                "B1_CONTROL_HISTORY_WRITER_DSN": writer,
+                "B1_CONTROL_HISTORY_SCHEMA": schema,
+                "B1_CONTROL_HISTORY_CONSUMERS": json.dumps(consumers),
+                "B1_JETSTREAM_DOMAIN": "",
+            }):
+                asyncio.run(broker(seed))
+                run_date = HOUR + timedelta(days=1)
+                run = b1_control_history().test(logical_date=run_date, run_after=run_date)
+                assert run.state == "success"
+                assert rows() == (2, 3, 0)
+                assert asyncio.run(broker(pending, "evt-instruction")) == (0, 0, 2)
+                assert asyncio.run(broker(pending, "evt-status")) == (0, 0, 1)
+
+                later = {**events[0], "event_id": str(uuid5(NAMESPACE_URL, "trial-lock-timeout"))}
+                seq = asyncio.run(broker(publish, "evt-instruction", later))
+                with psycopg.connect(dsn) as lock:
+                    lock.execute("LOCK TABLE control_ingest_trial.b1_control_event_refs IN ACCESS EXCLUSIVE MODE")
+                    assert_failure(Retryable, "database_unavailable")
+                    assert asyncio.run(broker(pending, "evt-instruction")) == (1, 0, seq - 1)
+                assert rows() == (2, 3, 0)
+                assert archive_pending_history()["evt-instruction"]["inserted_events"] == 1
+                assert asyncio.run(broker(pending, "evt-instruction")) == (0, 0, seq)
+
+                committed = {**events[0], "event_id": str(uuid5(NAMESPACE_URL, "trial-ack-timeout"))}
+                seq = asyncio.run(broker(publish, "evt-instruction", committed))
+
+                async def unconfirmed_ack(message, timeout):
+                    assert message.metadata.sequence.stream == seq and rows() == (4, 5, 0)
+                    raise NatsTimeout()
+
+                with patch.object(Msg, "ack_sync", unconfirmed_ack):
+                    assert_failure(Retryable, "history_jetstream_unavailable")
+                assert asyncio.run(broker(pending, "evt-instruction")) == (1, 0, seq - 1)
+                retry = archive_pending_history()["evt-instruction"]
+                assert (retry["inserted_events"], retry["duplicate_events"], retry["redelivered_messages"]) == (0, 1, 1)
+                assert rows() == (4, 5, 0)
+                assert asyncio.run(broker(pending, "evt-instruction")) == (0, 0, seq)
+
+                bad_payload = b"{invalid-json"
+                seq = asyncio.run(broker(publish, "evt-instruction", bad_payload))
+                with psycopg.connect(dsn) as lock:
+                    lock.execute("LOCK TABLE control_ingest_trial.b1_control_event_quarantine IN ACCESS EXCLUSIVE MODE")
+                    assert_failure(Retryable, "database_unavailable")
+                    assert asyncio.run(broker(pending, "evt-instruction")) == (1, 0, seq - 1)
+                assert rows() == (4, 5, 0)
+
+                async def unconfirmed_quarantine_ack(message, timeout):
+                    assert message.metadata.sequence.stream == seq and rows() == (4, 5, 1)
+                    raise NatsTimeout()
+
+                with patch.object(Msg, "ack_sync", unconfirmed_quarantine_ack):
+                    assert_failure(Retryable, "history_jetstream_unavailable")
+                assert asyncio.run(broker(pending, "evt-instruction")) == (1, 0, seq - 1)
+                retry = archive_pending_history()["evt-instruction"]
+                assert (retry["quarantined_events"], retry["quarantine_redeliveries"], retry["redelivered_messages"]) == (0, 1, 1)
+                assert rows() == (4, 5, 1)
+                assert asyncio.run(broker(pending, "evt-instruction")) == (0, 0, seq)
+
+                # Mix normal, conflicting, and normal records on the same stream. Leave a second stream queued too.
+                before = {**events[0], "event_id": str(uuid5(NAMESPACE_URL, "trial-before-outage"))}
+                conflict = canonical_json({**before, "site_id": "conflict"}).encode()
+                after = {**events[0], "event_id": str(uuid5(NAMESPACE_URL, "trial-after-conflict"))}
+                status = {**events[1], "event_id": str(uuid5(NAMESPACE_URL, "trial-status-outage"))}
+                first_sequence = asyncio.run(broker(publish, "evt-instruction", before))
+                conflict_sequence = asyncio.run(broker(publish, "evt-instruction", conflict))
+                last_sequence = asyncio.run(broker(publish, "evt-instruction", after))
+                assert (conflict_sequence, last_sequence) == (first_sequence + 1, first_sequence + 2)
+
+                timeline = {"intake_started": monotonic()}
+                pg_ctl = [str(pg_bin / "pg_ctl"), "-D", str(root / "postgres")]
+                archive = history_ingest.archive_control_event
+                ack_sync = Msg.ack_sync
+
+                def archive_with_outage(connection, schema, stream, sequence, event):
+                    if stream == "evt-instruction" and sequence == last_sequence and "db_stopped" not in timeline:
+                        subprocess.run([*pg_ctl, "-m", "fast", "-w", "stop"], check=True, stdout=subprocess.DEVNULL)
+                        timeline["db_stopped"] = monotonic()
+                    result = archive(connection, schema, stream, sequence, event)
+                    if stream == "evt-instruction" and sequence == last_sequence:
+                        timeline.setdefault("first_commit_after_restart", monotonic())
+                    return result
+
+                async def track_final_ack(message, timeout):
+                    await ack_sync(message, timeout=timeout)
+                    if message.metadata.stream == "evt-status" and message.metadata.sequence.stream == status_sequence:
+                        timeline["last_recovery_ack"] = monotonic()
+
+                with patch.object(history_ingest, "archive_control_event", archive_with_outage):
+                    try:
+                        assert_failure(Retryable, "database_unavailable")
+                        assert "db_stopped" in timeline
+                        status_sequence = asyncio.run(broker(publish, "evt-status", status))
+                        timeline["status_published_during_outage"] = monotonic()
+                        assert_failure(Retryable, "database_unavailable")
+                        # Keep PostgreSQL stopped while JetStream accepts a new status message.
+                        sleep(max(0, outage_hold_seconds - (monotonic() - timeline["db_stopped"])))
+                        during = {
+                            "evt-instruction": asyncio.run(broker(pending, "evt-instruction")),
+                            "evt-status": asyncio.run(broker(pending, "evt-status")),
+                        }
+                        assert during == {"evt-instruction": (1, 0, conflict_sequence), "evt-status": (0, 1, status_sequence - 1)}
+                        timeline["unacknowledged_verified"] = monotonic()
+                    finally:
+                        if "db_stopped" in timeline:
+                            start_trial_postgres(root, pg_ctl)
+                            timeline["db_ready"] = monotonic()
+                    assert rows() == (5, 6, 2), "The two preceding writes must survive restart and the interrupted write must be absent"
+                    with patch.object(Msg, "ack_sync", track_final_ack):
+                        recovered = archive_pending_history()
+
+                instr = recovered["evt-instruction"]
+                assert (instr["inserted_events"], instr["duplicate_events"], instr["redelivered_messages"]) == (1, 0, 1)
+                assert recovered["evt-status"]["inserted_events"] == 1
+                assert rows() == (7, 8, 2)
+                assert asyncio.run(broker(pending, "evt-instruction")) == (0, 0, last_sequence)
+                assert asyncio.run(broker(pending, "evt-status")) == (0, 0, status_sequence)
+                with psycopg.connect(dsn) as db:
+                    original = db.execute(
+                        "SELECT site_id FROM control_ingest_trial.b1_control_events WHERE event_id = %s",
+                        (before["event_id"],),
+                    ).fetchone()[0]
+                    quarantine = db.execute("""
+                        SELECT error_code, payload_sha256, payload FROM control_ingest_trial.b1_control_event_quarantine
+                        WHERE stream = 'evt-instruction' AND stream_sequence = %s
+                        """, (conflict_sequence,)).fetchone()
+                    excluded = db.execute("""
+                        SELECT count(*) FROM control_ingest_trial.b1_control_event_refs
+                        WHERE stream = 'evt-instruction' AND stream_sequence = %s
+                        """, (conflict_sequence,)).fetchone()[0]
+                assert original == before["site_id"]
+                assert quarantine == ("control_event_conflict", sha256(conflict), conflict) and excluded == 0
+                assert timeline["db_ready"] <= timeline["first_commit_after_restart"] <= timeline["last_recovery_ack"]
+                elapsed = {name: round(value - timeline["intake_started"], 6) for name, value in timeline.items()}
+        finally:
+            server.terminate()
+            server.wait(timeout=6)
+
+    return {
+        "airflow_run": "success", "initial_events": 2, "initial_references": 3,
+        "db_failure_rolled_back_and_redelivered": True, "ack_timeout_redelivered_without_duplicate": True,
+        "quarantine_failure_unacknowledged": True, "quarantine_ack_loss_deduplicated": True,
+        "conflicting_payload_quarantined_and_original_preserved": True,
+        "client_bound_existing_consumers_with_scoped_permissions": True,
+        "history_roles": {"scoped_grants": True, "idempotent_reapply": True, "wrong_database_rejected": True,
+                          "inherited_reader_access_rejected": True, "existing_settlement_insert_preserved": True},
+        "postgres_outage": {
+            "timeline_seconds": elapsed,
+            "planned_offline_hold_seconds": outage_hold_seconds,
+            "offline_seconds": round(timeline["db_ready"] - timeline["db_stopped"], 6),
+            "restart_to_first_commit_seconds": round(timeline["first_commit_after_restart"] - timeline["db_ready"], 6),
+            "restart_to_last_ack_seconds": round(timeline["last_recovery_ack"] - timeline["db_ready"], 6),
+            "mixed_deliveries": 4, "normal_events": 3, "conflicts_quarantined": 1,
+            "normal_duplicates_added": 0, "pending_before_restart": 1, "unacknowledged_before_restart": 1,
+            "pending_after_recovery": 0, "unacknowledged_after_recovery": 0,
+            "recovery_summary": recovered,
+        },
+    }
+
+
+def verify(root, pg_bin, dsn, nats_server=None):
+    import psycopg
+    from psycopg import errors, sql
+    from psycopg.conninfo import make_conninfo
 
     from b1_settlement import b1_settlement
     import b1_settlement as module
+    from jammy_b1_settlement.history_store import archive_control_event, read_archived_history
     from jammy_b1_settlement.inputs import sealed_metering
     from jammy_b1_settlement.settlement import Blocked, Retryable, WindowRequest, reconcile
     from jammy_b1_settlement.store import save_result
@@ -242,6 +580,10 @@ def verify(root, pg_bin, dsn):
     conf, events, objects = fixture()
     graph = b1_settlement()
     observations = {}
+    if nats_server is not None:
+        observations["control_history_ingest"] = verify_control_ingest(
+            root, pg_bin, dsn, nats_server, canonical_history_events(events),
+        )
     alerts = []
     save_counts = []
 
@@ -266,7 +608,7 @@ def verify(root, pg_bin, dsn):
 
     def run_case(name, slot, read=archive_read, after_commit=False, expected_state="success",
                  reconcile_attempts=1, write_attempts=1, expected_count=1, expected_alert=None,
-                 expected_insertions=(), expected_rows_on_write_failure=()):
+                 expected_insertions=(), expected_rows_on_write_failure=(), run_conf=None):
         saved_calls = 0
         alerts.clear()
         save_counts.clear()
@@ -291,12 +633,17 @@ def verify(root, pg_bin, dsn):
 
         with (
             patch.object(module, "garage_reader", return_value=read),
-            patch.object(module, "read_history", side_effect=history_source),
+            patch.object(module, "read_history", side_effect=history_source) as jetstream,
             patch.object(module, "save_result", side_effect=write),
             patch.object(module.logger, "error", side_effect=logged_error),
         ):
             date = HOUR + timedelta(days=1, minutes=slot)
-            run = graph.test(logical_date=date, run_after=date, run_conf=conf)
+            run = graph.test(logical_date=date, run_after=date, run_conf=run_conf or conf)
+            source = (run_conf or conf).get("history_source", os.environ.get("B1_SETTLEMENT_HISTORY_SOURCE"))
+            if source == "db-b1":
+                jetstream.assert_not_called()
+            elif run_conf and run_conf.get("history_source") == "jetstream":
+                jetstream.assert_called_once()
         schema = os.environ["B1_SETTLEMENT_SCHEMA"]
         state = run.state
         read_tries = run.get_task_instance("reconcile_window").try_number
@@ -402,6 +749,74 @@ def verify(root, pg_bin, dsn):
         assert save_result(pending, None, "pg-secret-environment") == 1
         assert save_result(pending, None, "pg-secret-environment-replay") == 0
     assert rows_in("secret_environment") == 1
+
+    create_schema("archived")
+    subprocess.run([
+        str(pg_bin / "psql"), "-X", dsn, "-v", "ON_ERROR_STOP=1", "-v", "history_schema=archived",
+        "-f", str(PROJECT / "sql/b1_control_history.sql"),
+    ], check=True, stdout=subprocess.DEVNULL)
+    events = canonical_history_events(events)
+    stream = "b1-control-test"
+    archive_conf = {**conf, "history_refs": [{"stream": stream, "sequences": [101, 102]}], "history_source": "db-b1"}
+    archive_request = WindowRequest.from_conf(archive_conf)
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute("""
+            CREATE ROLE control_archive_writer LOGIN;
+            CREATE ROLE control_archive_reader LOGIN;
+            GRANT USAGE ON SCHEMA archived TO control_archive_writer, control_archive_reader;
+            GRANT SELECT, INSERT ON archived.b1_control_events, archived.b1_control_event_refs TO control_archive_writer;
+            GRANT SELECT ON archived.b1_control_events, archived.b1_control_event_refs TO control_archive_reader;
+            GRANT SELECT, INSERT ON archived.b1_settlement_results TO control_archive_reader;
+        """)
+        connection.execute("SET ROLE control_archive_writer")
+        assert archive_control_event(connection, "archived", stream, 101, events[0]) is True
+        assert archive_control_event(connection, "archived", stream, 101, events[0]) is False
+        assert archive_control_event(connection, "archived", stream, 103, events[0]) is False
+        for rejected, expected_code in (
+            ({**events[0], "site_id": "jammy-b"}, "control_event_conflict"),
+            (events[1], "control_reference_conflict"),
+        ):
+            try:
+                archive_control_event(connection, "archived", stream, 101, rejected)
+            except Blocked as failure:
+                assert failure.code == expected_code
+            else:
+                raise AssertionError(f"Expected {expected_code}")
+        assert connection.execute("SELECT count(*) FROM archived.b1_control_events").fetchone()[0] == 1
+        try:
+            read_archived_history(archive_request.history_refs)
+        except Retryable as failure:
+            assert failure.code == "control_history_unavailable"
+        else:
+            raise AssertionError("Incomplete history must wait for the missing B1 message")
+        assert archive_control_event(connection, "archived", stream, 102, events[1]) is True
+        assert connection.execute("SELECT count(*) FROM archived.b1_control_event_refs").fetchone()[0] == 3
+        connection.execute("SET ROLE control_archive_reader")
+        try:
+            connection.execute("DELETE FROM archived.b1_control_events")
+        except errors.InsufficientPrivilege:
+            pass
+        else:
+            raise AssertionError("Airflow must have read-only rights on the history tables")
+
+    assert read_archived_history(archive_request.history_refs) == events
+    archive_input = reconcile(archive_request, events, readings, seals, files)["input_id"]
+    replay_conf = {**archive_conf, "expected_input_id": archive_input}
+    reader_dsn = make_conninfo(dsn, user="control_archive_reader")
+    with patch.dict(os.environ, {"B1_SETTLEMENT_DSN": reader_dsn}):
+        run_case("archived_history_first", 8, run_conf=archive_conf, expected_insertions=(1,))
+        run_case("archived_history_replay", 9, run_conf=replay_conf, expected_insertions=(0,))
+    with patch.dict(os.environ, {"B1_SETTLEMENT_DSN": reader_dsn, "B1_SETTLEMENT_HISTORY_SOURCE": "db-b1"}):
+        run_case("same_input_via_jetstream", 10, run_conf={**replay_conf, "history_source": "jetstream"},
+                 expected_insertions=(0,))
+        implicit_history_conf = {key: value for key, value in replay_conf.items() if key != "history_source"}
+        run_case("history_db_overlay_default", 11, run_conf=implicit_history_conf, expected_insertions=(0,))
+    observations["control_history"] = {
+        "archived_events": 2, "stored_references": 3, "conflicts_rejected": True,
+        "missing_reference_retries": True, "archive_reader_read_only": True,
+        "same_input_id_across_sources": True,
+    }
+
     with sqlite3.connect(root / "airflow/airflow.db") as metadata:
         assert metadata.execute("SELECT count(*) FROM import_error").fetchone()[0] == 0
     with psycopg.connect(dsn) as connection:
@@ -417,9 +832,15 @@ def verify(root, pg_bin, dsn):
     print(f"Evidence: {report}")
 
 
+def start_trial_postgres(root, ctl):
+    subprocess.run([*ctl, "-l", str(root / "postgres.log"), "-o", f"-k {root} -p 55432 -c listen_addresses=''",
+                    "-w", "start"], check=True, stdout=subprocess.DEVNULL)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--postgres-bin", type=Path, required=True, help="directory containing initdb, pg_ctl and psql")
+    parser.add_argument("--nats-server", type=Path, help="optional local nats-server executable for pull and ACK verification")
     args = parser.parse_args()
     pg_bin = args.postgres_bin.resolve()
     root = Path(mkdtemp(prefix="b1-settlement.", dir="/tmp")).resolve()
@@ -433,6 +854,7 @@ def main():
         "PYTHONPATH": os.pathsep.join(filter(None, (str(PROJECT), os.environ.get("PYTHONPATH")))),
     })
     os.environ.pop("B1_SETTLEMENT_ALERT_WEBHOOK", None)
+    os.environ.pop("B1_SETTLEMENT_HISTORY_SOURCE", None)
     sys.path.insert(0, str(PROJECT))
     sys.path.insert(0, str(PROJECT / "dags"))
     print(f"Evidence directory: {root}", flush=True)
@@ -442,10 +864,9 @@ def main():
                     "--no-locale", "-U", "postgres"],
                    check=True, stdout=subprocess.DEVNULL)
     ctl = [str(pg_bin / "pg_ctl"), "-D", str(pgdata)]
-    subprocess.run([*ctl, "-l", str(root / "postgres.log"), "-o", f"-k {root} -p 55432 -c listen_addresses=''",
-                    "-w", "start"], check=True, stdout=subprocess.DEVNULL)
+    start_trial_postgres(root, ctl)
     try:
-        verify(root, pg_bin, dsn)
+        verify(root, pg_bin, dsn, args.nats_server.resolve() if args.nats_server else None)
     finally:
         subprocess.run([*ctl, "-m", "fast", "-w", "stop"], check=True, stdout=subprocess.DEVNULL)
 

@@ -57,7 +57,7 @@ jobs:
           bag = DagBag(dag_folder="/opt/airflow/dags", include_examples=False)
           if bag.import_errors:
               raise SystemExit(bag.import_errors)
-          expected = {"b1_replay_smoke", "b1_settlement"}
+          expected = {"b1_replay_smoke", "b1_settlement", "b1_control_history"}
           missing = expected.difference(bag.dags)
           if missing:
               raise SystemExit(f"Missing DAGs: {sorted(missing)}")

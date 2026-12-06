@@ -39,7 +39,7 @@ def garage_reader():
     )
 
     endpoint = required_env("B1_GARAGE_ENDPOINT")
-    bucket = required_env("B1_GARAGE_BUCKET")
+    bucket = os.environ.get("B1_GARAGE_BUCKET", "jammy-meter")
     try:
         parsed = urlsplit(endpoint)
         if parsed.scheme != "https" or not parsed.hostname:
