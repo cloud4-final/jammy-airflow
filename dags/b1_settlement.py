@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 from airflow.sdk import dag, get_current_context, task
 from airflow.sdk.exceptions import AirflowFailException
 
+from jammy_b1_settlement.history_store import read_archived_history
 from jammy_b1_settlement.inputs import garage_reader, read_history, sealed_metering
 from jammy_b1_settlement.settlement import Blocked, Retryable, WindowRequest, canonical_json, reconcile
 from jammy_b1_settlement.store import save_result
@@ -89,9 +90,14 @@ def b1_settlement():
     def reconcile_window():
         context = get_current_context()
         with task_failure_policy(context):
-            request = WindowRequest.from_conf(context["dag_run"].conf or {})
+            conf = context["dag_run"].conf or {}
+            default_source = os.environ.get("B1_SETTLEMENT_HISTORY_SOURCE")
+            if default_source is not None:
+                conf = {"history_source": default_source, **conf}
+            request = WindowRequest.from_conf(conf)
             readings, seals, files = sealed_metering(request, garage_reader())
-            result = reconcile(request, read_history(request.history_refs), readings, seals, files)
+            history_reader = read_archived_history if request.history_source == "db-b1" else read_history
+            result = reconcile(request, history_reader(request.history_refs), readings, seals, files)
             return {"result": result, "supersedes_input_id": request.supersedes_input_id}
 
     @task(**retry_policy)

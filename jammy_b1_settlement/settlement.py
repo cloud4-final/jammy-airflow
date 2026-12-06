@@ -75,6 +75,7 @@ class WindowRequest:
     sample_period_seconds: int | None
     expected_input_id: str | None
     supersedes_input_id: str | None
+    history_source: str = "jetstream"
 
     @property
     def hour_end(self):
@@ -103,7 +104,10 @@ class WindowRequest:
 
             refs = conf["history_refs"]
             if not isinstance(refs, list) or not refs:
-                raise ValueError("provide JetStream stream and sequence references")
+                raise ValueError("provide B1 stream and sequence references")
+            history_source = conf.get("history_source", "jetstream")
+            if history_source not in ("jetstream", "db-b1"):
+                raise ValueError("history_source must be jetstream or db-b1")
             sources = set()
             for ref in refs:
                 stream = nonempty(ref["stream"])
@@ -129,6 +133,7 @@ class WindowRequest:
                 nonempty(reference) if reference is not None else None, period,
                 input_version(conf.get("expected_input_id")),
                 input_version(conf.get("supersedes_input_id")),
+                history_source,
             )
         except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError) as error:
             raise Blocked("invalid_run_configuration", f"Invalid settlement run configuration: {error}") from None

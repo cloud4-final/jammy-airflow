@@ -1,0 +1,68 @@
+# Complete scheduler overlay for an existing LocalExecutor release. Helm replaces env lists.
+# Use this in place of values-settlement for the history-backed trial.
+createUserJob:
+  enabled: false
+
+scheduler:
+  nodeSelector:
+    jammy.io/airflow: "true"
+    kubernetes.io/hostname: example-b1-node
+  env:
+    - name: B1_GARAGE_ENDPOINT
+      value: https://garage.example.invalid
+    - name: B1_GARAGE_REGION
+      value: garage
+    - name: B1_GARAGE_BUCKET
+      value: example-meter
+    - name: AWS_CA_BUNDLE
+      value: /etc/garage-ca/ca.crt
+    - name: AWS_ACCESS_KEY_ID
+      valueFrom:
+        secretKeyRef: {name: example-garage-read, key: AWS_ACCESS_KEY_ID}
+    - name: AWS_SECRET_ACCESS_KEY
+      valueFrom:
+        secretKeyRef: {name: example-garage-read, key: AWS_SECRET_ACCESS_KEY}
+    - name: B1_SETTLEMENT_SCHEMA
+      value: settle_test
+    - name: PGHOST
+      valueFrom:
+        secretKeyRef: {name: example-postgres-writer, key: PGHOST}
+    - name: PGPORT
+      valueFrom:
+        secretKeyRef: {name: example-postgres-writer, key: PGPORT}
+    - name: PGDATABASE
+      valueFrom:
+        secretKeyRef: {name: example-postgres-writer, key: PGDATABASE}
+    - name: PGUSER
+      valueFrom:
+        secretKeyRef: {name: example-postgres-writer, key: PGUSER}
+    - name: PGPASSWORD
+      valueFrom:
+        secretKeyRef: {name: example-postgres-writer, key: PGPASSWORD}
+    - name: B1_SETTLEMENT_HISTORY_SOURCE
+      value: db-b1
+    - name: B1_CONTROL_HISTORY_SCHEMA
+      value: b1_history_test
+    - name: B1_JETSTREAM_DOMAIN
+      value: example-b
+    - name: B1_CONTROL_HISTORY_CONSUMERS
+      value: '{"example-control-stream":"example-b1-history-consumer"}'
+    - name: B1_CONTROL_HISTORY_NATS_URL
+      value: nats://nats.example.invalid:4222
+    - name: B1_CONTROL_HISTORY_NATS_USER
+      valueFrom:
+        secretKeyRef: {name: example-b1-reader, key: NATS_USER}
+    - name: B1_CONTROL_HISTORY_NATS_PASSWORD
+      valueFrom:
+        secretKeyRef: {name: example-b1-reader, key: NATS_PASSWORD}
+    - name: B1_CONTROL_HISTORY_WRITER_DSN
+      valueFrom:
+        secretKeyRef: {name: example-b1-history-db, key: B1_CONTROL_HISTORY_WRITER_DSN}
+  extraVolumes:
+    - name: garage-ca
+      configMap:
+        name: example-garage-ca
+  extraVolumeMounts:
+    - name: garage-ca
+      mountPath: /etc/garage-ca
+      readOnly: true

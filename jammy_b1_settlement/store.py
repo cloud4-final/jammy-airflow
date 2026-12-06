@@ -1,5 +1,6 @@
-"""Save immutable settlement versions in PostgreSQL."""
+"""Connect to PostgreSQL and save immutable settlement versions."""
 
+from contextlib import contextmanager
 import os
 
 from jammy_b1_settlement.inputs import required_env
@@ -56,19 +57,19 @@ def persist(connection, schema, result, supersedes_input_id, run_id):
         return 1
 
 
-def save_result(result, supersedes_input_id, run_id):
+@contextmanager
+def settlement_connection(*, dsn=None):
     import psycopg
     from psycopg import IsolationLevel
 
-    dsn = os.environ.get("B1_SETTLEMENT_DSN")
+    dsn = dsn or os.environ.get("B1_SETTLEMENT_DSN")
     if not dsn:
         for name in ("PGHOST", "PGDATABASE", "PGUSER"):
             required_env(name)
-    schema = required_env("B1_SETTLEMENT_SCHEMA")
     try:
         with psycopg.connect(dsn or "", connect_timeout=10) as connection:
             connection.isolation_level = IsolationLevel.READ_COMMITTED
-            return persist(connection, schema, result, supersedes_input_id, run_id)
+            yield connection
     except psycopg.Error as error:
         state = error.sqlstate or ""
         invalid_connection = any(
@@ -81,4 +82,10 @@ def save_result(result, supersedes_input_id, run_id):
             or (not state and isinstance(error, psycopg.OperationalError) and not invalid_connection)
         ):
             raise Retryable("database_unavailable", "Temporary PostgreSQL connection or transaction failure") from None
-        raise Blocked("database_rejected", f"PostgreSQL rejected the write (SQLSTATE {state or 'unknown'})") from None
+        raise Blocked("database_rejected", f"PostgreSQL rejected the operation (SQLSTATE {state or 'unknown'})") from None
+
+
+def save_result(result, supersedes_input_id, run_id):
+    schema = required_env("B1_SETTLEMENT_SCHEMA")
+    with settlement_connection() as connection:
+        return persist(connection, schema, result, supersedes_input_id, run_id)

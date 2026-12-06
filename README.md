@@ -4,12 +4,11 @@ B1 Airflow의 계량·지시 대조용 시험 DAG와 실행 환경이다. 합성
 
 | 경로 | 내용 |
 | --- | --- |
-| `dags/` | 모의 재실행용 `b1_replay_smoke`와 B1 정산용 `b1_settlement` |
+| `dags/` | 모의 재실행용 `b1_replay_smoke`, 이력 적재용 `b1_control_history`, 정산용 `b1_settlement` |
 | `tools/` | manifest 해시 검사, 재실행 결과 대조, 계량 집계·저장 |
 | `fixtures/synthetic/` | 입력 ID와 파일 해시가 고정된 합성 Parquet·JSON |
 | `Dockerfile` | Airflow 3.2.2, Node.js 24.22.3, PyArrow 26.0.1, DAG가 포함된 Linux amd64 이미지 정의 |
 | `deploy/helm/` | Airflow 차트 1.22.0 시험 values 및 이미지 설정 예시 |
-| `sql/` | 결과 테이블과 중복·정정 버전 제약 |
 
 ## 로컬 재현
 
@@ -63,29 +62,30 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
 
 ## B1 정산 DAG와 시험 스키마
 
-`b1_settlement`는 수동으로 실행하는 첫 통합 시험 DAG다. UTC 한 시간 안의 지시 한 건과 태양광 설비 한 대를 처리한다. Garage의 `_SEALED-*.json`이 지정한 Parquet와 객체별 `*.manifest.json`을 읽고 SHA-256·건수·스키마를 대조한다. JetStream에서는 지정한 스트림·시퀀스의 지시와 명령 결과를 읽는다. 이 시험에서는 JetStream consumer를 만들거나 ACK하지 않는다. [마감 파일 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/BATCH_HANDOFF.md) · [제어 이벤트 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/CONTROL_EVENTS.md)
+`b1_settlement`는 UTC 한 시간 안의 지시 한 건과 태양광 설비 한 대를 대조한다. Garage의 `_SEALED-*.json`이 지정한 Parquet와 객체별 `*.manifest.json`을 읽고 SHA-256·건수·스키마를 확인한다. 운영 검증은 `b1_control_history` DAG에서 JetStream 메시지를 이력 DB에 먼저 보존한 뒤, 정산 DAG가 `db-b1`에서 같은 이력을 읽는 순서로 진행한다. [마감 파일 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/BATCH_HANDOFF.md) · [제어 이벤트 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/CONTROL_EVENTS.md)
 
-Airflow LocalExecutor의 스케줄러에서 아래 접속 설정을 사용한다. 이 저장소의 values는 렌더링용 예시다. 실제 노드, 서버 주소와 Secret·ConfigMap 참조는 배포 환경의 별도 values에서 지정한다.
+환경별 접속 설정을 Airflow LocalExecutor의 스케줄러에 연결한다.
 
-| 설정 | 예시 및 용도 |
+| 설정 | 시험 값 또는 참조 |
 | --- | --- |
-| 스케줄러 배치 | 입력 저장소에 접근할 수 있는 노드로 제한한다. 예시 노드는 `example-b1-node`다. |
-| `B1_GARAGE_ENDPOINT`, `B1_GARAGE_BUCKET`, `B1_GARAGE_REGION` | 각각 `https://garage.example.invalid`, `example-meter`, `garage` |
-| Garage 자격 증명과 CA | 읽기 전용 Secret을 SDK 자격 증명에 연결하고, CA를 마운트해 그 경로를 `AWS_CA_BUNDLE`로 전달한다. |
-| `B1_JETSTREAM_URL`, `B1_JETSTREAM_DOMAIN` | 메시지 조회 전용 연결 정보는 Secret에서 읽고, 도메인은 환경에 맞게 확인한다. |
-| PostgreSQL 환경 변수, `B1_SETTLEMENT_SCHEMA` | `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`는 Secret에서 읽는다. 시험 스키마 예시는 `settle_test`다. 로컬에서는 `B1_SETTLEMENT_DSN`을 사용할 수 있다. |
-| `B1_SETTLEMENT_ALERT_WEBHOOK` | 최종 실패를 전송할 때 HTTPS 웹훅을 Secret으로 주입한다. |
+| 스케줄러 배치 | 배포 설정의 노드 선택자로 고정 |
+| `B1_GARAGE_ENDPOINT`, `B1_GARAGE_BUCKET`, `B1_GARAGE_REGION` | `https://garage.example.invalid`, `example-meter`, `garage` |
+| Garage 자격 증명과 CA | 읽기 전용 Secret `example-garage-read`을 SDK 자격 증명에 연결. ConfigMap `garage-ca`의 `ca.crt`를 마운트하고 경로를 `AWS_CA_BUNDLE`에 지정 |
+| `B1_JETSTREAM_URL`, `B1_JETSTREAM_DOMAIN` | JetStream 직접 조회 시험의 접속 정보와 배포 설정의 도메인 |
+| `B1_CONTROL_HISTORY_SCHEMA` | `db-b1` 이력 조회용 선택 설정. 생략하면 `B1_SETTLEMENT_SCHEMA`를 사용한다. |
+| PostgreSQL 환경 변수, `B1_SETTLEMENT_SCHEMA` | `example-postgres-writer`의 `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`와 `settle_test`. 로컬에서는 `B1_SETTLEMENT_DSN`을 사용할 수 있다. |
+| `B1_SETTLEMENT_ALERT_WEBHOOK` | 팀 알림을 연결할 경우에만 HTTPS 웹훅을 Secret으로 주입 |
 
-[`values-settlement.example.yaml`](deploy/helm/values-settlement.example.yaml)은 Garage·DB·JetStream 연결에 필요한 값의 형식을 보여준다. `*.local.yaml`과 `*.local.yml`은 Git에서 제외한다. `sql/b1_settlement_results.sql`은 `psql -v ON_ERROR_STOP=1 -v settlement_schema=settle_test -f sql/b1_settlement_results.sql`로 스키마 소유자가 최초 적용한다. 별도 역할로 태스크를 실행하는 경우 해당 역할에는 스키마 `USAGE`와 테이블 `SELECT`, `INSERT`가 필요하다.
+[`values-settlement.example.yaml`](deploy/helm/values-settlement.example.yaml)에 확인한 Garage·DB Secret 키와 CA 연결을 반영했다. JetStream 직접 조회 시험은 조회 계정의 접속 정보를 `example-jetstream-reader` Secret에 준비한 뒤 실행한다. `sql/b1_settlement_results.sql`은 `psql -v ON_ERROR_STOP=1 -v settlement_schema=settle_test -f sql/b1_settlement_results.sql`로 스키마 소유자가 최초 적용한다. 다른 역할로 태스크를 실행하는 경우 해당 역할에는 스키마 `USAGE`와 결과 테이블 `SELECT`, `INSERT`가 필요하다.
 
 수동 실행 설정에는 다음 형식으로 확인된 실제 마감 키와 B1 스트림 내 시퀀스를 지정한다. 아래 값은 형식 예시다.
 
 ```json
 {
-  "hour": "2099-01-01T00:00:00Z",
+  "hour": "2026-12-02T04:00:00Z",
   "instruction_id": "test-instruction-id",
   "asset_id": "registered-test-asset",
-  "seal_keys": ["jammy-a/raw/profile=solar/dt=2099-01-01/hour=00/_SEALED-example-ingest.json"],
+  "seal_keys": ["jammy-a/raw/profile=solar/dt=2026-12-02/hour=04/_SEALED-ingest-a1.json"],
   "history_refs": [
     {"stream": "evt-instruction", "sequences": [101]},
     {"stream": "evt-status", "sequences": [205]}
@@ -98,6 +98,30 @@ Airflow LocalExecutor의 스케줄러에서 아래 접속 설정을 사용한다
 입력 확인과 결과 저장은 별도 태스크다. 저장 재시도는 같은 Run에서 앞 태스크가 만든 입력 버전과 결과를 그대로 사용한다. 일시 장애는 처음 이후 최대 두 번 재시도하고, 한도까지 실패하면 `replay_pending`을 로그에 남긴다. 해시·스키마·권한·결과 충돌은 재시도 없이 `blocked`를 기록한다. 웹훅을 연결하면 최종 실패도 발송한다.
 
 같은 입력은 결과 내용까지 일치하면 추가 저장 0건으로 끝난다. 결과에 기록된 `input_id`를 재실행의 `expected_input_id`로 넘기면 원본 교체를 감지할 수 있다. 정정 입력을 저장할 때는 `supersedes_input_id`로 현재 버전을 지정하고 이전 행을 보존한다.
+
+### 보존된 제어 이력 조회
+
+실제 A 제어 이벤트는 `control-jammy-a`에서 발행된다. 운영 시험에는 먼저 보존한 스트림 이름과 시퀀스를 `history_refs`에 넣고, 실행 설정에 `"history_source": "db-b1"`을 추가한다. DB에서는 요청한 이력이 모두 보존됐을 때만 대조한다. 기존 실행의 `history_source` 기본값은 `jetstream`이다. 같은 B1 참조·이벤트·계량을 사용하면 이력 조회 경로와 무관하게 입력 ID가 같다.
+
+[`b1_control_history.sql`](sql/b1_control_history.sql)은 원본 JSON 이벤트를 `event_id`로 보존하고, B1의 `(stream, stream_sequence)`를 별도 참조로 연결한다. 적재 서비스가 같은 이벤트를 다시 받아도 최초 원본 한 건만 남긴다. 같은 ID에 다른 본문이 오거나 기존 시퀀스가 다른 이벤트를 가리키면 트랜잭션을 중단한다. 스트림을 재생성해 시퀀스를 다시 쓰는 경우에는 새 이름으로 입력 참조 범위를 나눠야 한다.
+
+### 운영 이력 적재 DAG
+
+`b1_control_history`는 수동 시험용이며 일시정지로 등록된다. 운영자가 미리 준비한 durable pull consumer에 연결하고, 한 Run에서 consumer당 최대 25건을 읽는다. 정상 메시지는 원본 행과 B1 시퀀스 참조를 함께 커밋한 뒤 ACK를 확인한다. 같은 ID에 다른 본문이나 잘못된 입력은 [격리 테이블](sql/b1_control_history_quarantine.sql)에 원본 바이트·스트림·시퀀스·오류 코드·SHA-256을 커밋한 뒤 ACK하고 다음 건을 읽는다. 격리에는 `(stream, stream_sequence, payload_sha256)`를 사용하므로 재전달돼도 한 행만 남는다. 격리된 데이터는 정산 입력을 조회하는 테이블에 들어가지 않는다.
+
+정상 저장이나 격리 저장에 실패하면 ACK 없이 오류를 처리한다. 일시적 DB 오류는 Airflow 재시도 대상이다. 전송 후 ACK 확인이 끊긴 메시지는 재수신할 때 기존 정상 행·참조 또는 격리 행을 재사용한다. 연결·권한·설정 오류는 이벤트의 영구 오류와 따로 처리한다. 격리 발생은 `B1_HISTORY_QUARANTINED` 로그의 참조와 오류 코드를 사용해 조사한다. 원본은 격리 테이블의 접근 권한으로 관리한다.
+
+`B1_CONTROL_HISTORY_RESULT`에 스트림별 삽입·중복·격리·재전달·ACK 건수, 실행 전후의 미전달·미확인 건수, 메시지 수신 후 DB 커밋까지의 최대 시간이 남는다. 시작과 종료 시점에 대기 중인 메시지가 있는데도 한 건도 받지 못하면 재시도한다. 이 시간에는 브로커 대기나 실행 예약 대기가 들어가지 않는다.
+
+| 적재 설정 | 값 |
+| --- | --- |
+| `B1_CONTROL_HISTORY_NATS_URL`, `B1_JETSTREAM_DOMAIN` | JetStream 주소와 배포 도메인. |
+| `B1_CONTROL_HISTORY_NATS_USER`, `B1_CONTROL_HISTORY_NATS_PASSWORD` | 적재 계정 사용자명과 비밀번호를 Secret에서 함께 전달한다. 기존 자격 증명이 포함된 URL 방식도 지원한다. |
+| `B1_CONTROL_HISTORY_CONSUMERS` | 스트림 → 사전에 생성된 consumer 매핑. 형식 예시 `{"evt-instruction":"b1-history-instructions","evt-status":"b1-history-status"}`. |
+| `B1_CONTROL_HISTORY_SCHEMA` | 담당자가 적용한 적재 스키마. 정산에서 같은 스키마를 조회한다. |
+| `B1_CONTROL_HISTORY_WRITER_DSN` | 해당 스키마의 `USAGE`와 이력·참조·격리 테이블의 `SELECT`·`INSERT`를 가진 적재 계정 DSN. Secret을 사용한다. |
+
+이력 스키마에 `b1_control_history.sql`을 처음 적용한 뒤 같은 스키마에 `b1_control_history_quarantine.sql`을 적용한다. 기존 이력 스키마에는 격리 SQL만 추가한다. 적재 계정은 지정 consumer의 `CONSUMER.INFO`, `CONSUMER.MSG.NEXT`, 해당 consumer의 ACK와 응답 수신에 필요한 권한을 사용한다. consumer는 명시적 ACK 설정을 사용한다. 정산 계정에는 정상 원본·참조 테이블의 `SELECT`를 부여한다. 현재 Helm 시험 설정은 기존 직접 조회 시험용이다. 공유 환경 배포 전에는 실제 B1 수신 스트림, consumer 설정, 격리 보존·처리 기준, 이력 스키마·권한을 확인한다.
 
 ### 정산 테이블 소유권과 쓰기 권한
 
@@ -127,5 +151,7 @@ python scripts/verify-local-settlement.py --postgres-bin /path/to/postgresql/bin
 ```
 
 시험은 계약 형식의 로컬 Parquet·manifest·제어 이벤트와 임시 Unix 소켓의 PostgreSQL을 사용한다. Airflow 같은 Run의 재시도, 동일 입력 재실행, 커밋 직후 응답 유실, 영구 장애·해시 불일치, 동시 저장과 정정 버전을 확인한다. 별도 시험 DB에서는 권한 분리 후 쓰기 계정으로 저장·재실행·정정을 검증하고 대상 테이블의 DDL과 수정·삭제가 거부되는지 확인한다. 결과는 임시 폴더의 `settlement-summary.json`에 남긴다.
+
+적재 DAG도 함께 검증하려면 위 명령에 `--nats-server /path/to/nats-server`를 추가한다. 시험용 JetStream은 루프백에서만 열린다. 결과 JSON의 `control_history_ingest`에서 정상 DAG 실행, DB 실패와 ACK 확인 실패 뒤 재전달, 격리의 중복 방지를 확인한다. `postgres_outage`에는 혼합 메시지를 적재하던 중 시험용 PostgreSQL을 내렸다 올린 시각, 재기동 이후 첫 커밋과 마지막 ACK까지의 시간, 복구 후 대기·미확인 건수가 남는다.
 
 아이맥에서 Airflow CLI로 새 DAG를 직접 불러올 때는 저장소 루트를 `PYTHONPATH`에 포함한다. Dockerfile은 정산 모듈을 DAG 디렉터리와 별도로 복사하고 이미지의 Python 경로에 등록한다.
