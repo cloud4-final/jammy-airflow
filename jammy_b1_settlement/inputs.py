@@ -93,6 +93,21 @@ def sealed_metering(request, read):
             raise Blocked("garage_object_too_large", f"Object exceeds the trial size limit: {key}")
         return raw
 
+    def object_manifest(key):
+        manifest_key = key.removesuffix(".parquet") + ".manifest.json"
+        raw = read_limited(manifest_key, MAX_JSON_BYTES)
+        manifest = json_object(raw, "invalid_object_manifest")
+        digest = manifest["sha256"]
+        if (
+            type(manifest["manifest_version"]) is not int or manifest["manifest_version"] != 1
+            or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
+            or manifest["source"] not in ("jetstream", "direct-db")
+            or type(manifest["rows"]) is not int or manifest["rows"] <= 0
+            or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        ):
+            raise ValueError("invalid object manifest version, source, row count or hash")
+        return manifest, sha256(raw)
+
     required_columns = {
         "event_id": pa.string(),
         "routing_key": pa.string(),
@@ -106,6 +121,8 @@ def sealed_metering(request, read):
     readings = {}
     by_time = {}
     totals = defaultdict(int)
+    late_keys = set()
+    new_samples = 0
     try:
         for seal_key in request.seal_keys:
             raw = read_limited(seal_key, MAX_JSON_BYTES)
@@ -127,25 +144,39 @@ def sealed_metering(request, read):
                     raise ValueError("seal contains a repeated key or a file outside its UTC hour")
                 filenames.add(name)
                 if key not in manifests:
-                    manifest_key = key.removesuffix(".parquet") + ".manifest.json"
-                    raw_manifest = read_limited(manifest_key, MAX_JSON_BYTES)
-                    manifest = json_object(raw_manifest, "invalid_object_manifest")
-                    digest = manifest["sha256"]
-                    if (
-                        type(manifest["manifest_version"]) is not int or manifest["manifest_version"] != 1
-                        or type(manifest["schema_version"]) is not int or manifest["schema_version"] != 1
-                        or manifest["source"] not in ("jetstream", "direct-db")
-                        or type(manifest["rows"]) is not int or manifest["rows"] <= 0
-                        or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
-                    ):
-                        raise ValueError("invalid object manifest version, source, row count or hash")
-                    manifests[key] = (manifest, sha256(raw_manifest))
+                    manifests[key] = object_manifest(key)
                 totals[seal_key] += manifests[key][0]["rows"]
             if totals[seal_key] != seal["rows"]:
                 raise ValueError("seal row count differs from the sum of the object manifests")
 
+        if request.supplement is not None:
+            supplement_key, supplement_hash = request.supplement
+            raw = read_limited(supplement_key, MAX_JSON_BYTES)
+            if sha256(raw) != supplement_hash:
+                raise Blocked("supplement_hash_mismatch", "Supplement differs from the selected version")
+            supplement = json_object(raw, "invalid_supplement")
+            entries = supplement["files"]
+            if (
+                type(supplement["version"]) is not int or supplement["version"] != 1
+                or timestamp(supplement["hour"]) != request.hour or supplement["asset_id"] != request.asset_id
+                or supplement["base_seals"] != seal_hashes or not isinstance(entries, list) or not entries
+            ):
+                raise Blocked("invalid_supplement", "Supplement must match the selected asset, hour and original seals")
+            prefix = supplement_key.rsplit("/", 1)[0]
+            for entry in entries:
+                key = nonempty(entry["key"])
+                folder, _, name = key.rpartition("/")
+                if folder != prefix or not name.endswith(".parquet") or key in late_keys:
+                    raise Blocked("invalid_supplement", "Supplement files must be unique and in its raw-late hour")
+                manifest, manifest_hash = object_manifest(key)
+                if entry["sha256"] != manifest["sha256"] or entry["manifest_sha256"] != manifest_hash:
+                    raise Blocked("supplement_file_changed", f"Supplement file or manifest differs from the list: {key}")
+                manifests[key] = (manifest, manifest_hash)
+                late_keys.add(key)
+
         files = {}
-        for key, (manifest, manifest_hash) in sorted(manifests.items()):
+        for key in sorted(manifests, key=lambda key: (key in late_keys, key)):
+            manifest, manifest_hash = manifests[key]
             content = read_limited(key, MAX_PARQUET_BYTES)
             digest = sha256(content)
             if digest != manifest["sha256"]:
@@ -174,11 +205,15 @@ def sealed_metering(request, read):
                             sample = (instant, kw(row["primary_value"]))
                             if readings.setdefault(event_id, sample) != sample:
                                 raise ValueError("conflicting copies of the same metering event")
+                            if key in late_keys and instant not in by_time:
+                                new_samples += 1
                             if by_time.setdefault(instant, sample[1]) != sample[1]:
                                 raise ValueError("conflicting metering values at the same timestamp")
                 if first != timestamp(manifest["min_event_time"]) or last != timestamp(manifest["max_event_time"]):
                     raise ValueError("Parquet event times differ from the object manifest")
 
+        if late_keys and not new_samples:
+            raise Blocked("supplement_no_new_metering", "Supplement has no new sample for the selected asset")
         return list(by_time.items()), seal_hashes, files
     except (KeyError, TypeError, ValueError, ArithmeticError, OSError, OverflowError) as error:
         raise Blocked("invalid_archive", f"Invalid sealed archive input: {error}") from None

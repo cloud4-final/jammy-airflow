@@ -76,6 +76,7 @@ class WindowRequest:
     expected_input_id: str | None
     supersedes_input_id: str | None
     history_source: str = "jetstream"
+    supplement: tuple[str, str] | None = None
 
     @property
     def hour_end(self):
@@ -101,6 +102,23 @@ class WindowRequest:
                     raise ValueError("seal_keys must point to solar seal files for the chosen hour")
             if len(set(keys)) != len(keys):
                 raise ValueError("seal_keys contains a duplicate")
+
+            supersedes = input_version(conf.get("supersedes_input_id"))
+            supplement = conf.get("supplement")
+            if supplement is not None:
+                prefix, _, name = nonempty(supplement["key"]).rpartition("/")
+                late_folders = {
+                    key.rsplit("/", 1)[0].removesuffix(hour_path) + hour_path.replace("raw/", "raw-late/", 1)
+                    for key in keys
+                }
+                digest = nonempty(supplement["sha256"])
+                if (
+                    supersedes is None or prefix not in late_folders
+                    or not re.fullmatch(r"_SUPPLEMENT-[A-Za-z0-9_-]+\.json", name)
+                    or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                ):
+                    raise ValueError("supplement requires a correction parent, a same-hour key and its SHA-256")
+                supplement = (supplement["key"], digest)
 
             refs = conf["history_refs"]
             if not isinstance(refs, list) or not refs:
@@ -132,8 +150,7 @@ class WindowRequest:
                 kw(baseline) if baseline is not None else None,
                 nonempty(reference) if reference is not None else None, period,
                 input_version(conf.get("expected_input_id")),
-                input_version(conf.get("supersedes_input_id")),
-                history_source,
+                supersedes, history_source, supplement,
             )
         except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError) as error:
             raise Blocked("invalid_run_configuration", f"Invalid settlement run configuration: {error}") from None
@@ -253,6 +270,9 @@ def reconcile(request, events, readings, seal_hashes, files):
         "baseline_reference": request.baseline_reference,
         "sample_period_seconds": request.sample_period_seconds,
     }
+    if request.supplement is not None:
+        key, digest = request.supplement
+        inputs["supplement"] = {"key": key, "sha256": digest}
     identifier = "sha256:" + sha256(canonical_json(inputs).encode())
     if request.expected_input_id is not None and identifier != request.expected_input_id:
         raise Blocked("input_version_changed", "The sealed files or selected history differ from the expected input version")
