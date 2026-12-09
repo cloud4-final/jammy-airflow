@@ -1,4 +1,4 @@
-"""Reconcile one solar asset and one instruction using a sealed UTC hour."""
+"""Reconcile one solar asset and one instruction using consecutive sealed UTC hours."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -63,6 +63,19 @@ def input_version(value):
     return value
 
 
+def archive_hour(key, *, late=False):
+    parts = nonempty(key).split("/")
+    prefix = "raw-late" if late else "raw"
+    if (
+        any(part in ("", ".", "..") for part in parts)
+        or parts[-5:-3] != [prefix, "profile=solar"]
+        or not re.fullmatch(r"dt=\d{4}-\d{2}-\d{2}", parts[-3])
+        or not re.fullmatch(r"hour=(?:[01]\d|2[0-3])", parts[-2])
+    ):
+        raise ValueError(f"object key must identify a UTC hour in {prefix}/profile=solar")
+    return timestamp(f"{parts[-3][3:]}T{parts[-2][5:]}:00:00Z")
+
+
 @dataclass(frozen=True)
 class WindowRequest:
     hour: datetime
@@ -77,10 +90,15 @@ class WindowRequest:
     supersedes_input_id: str | None
     history_source: str = "jetstream"
     supplement: tuple[str, str] | None = None
+    last_hour: datetime | None = None
 
     @property
     def hour_end(self):
         return self.hour + timedelta(hours=1)
+
+    @property
+    def sealed_until(self):
+        return (self.last_hour or self.hour) + timedelta(hours=1)
 
     @classmethod
     def from_conf(cls, conf):
@@ -91,33 +109,36 @@ class WindowRequest:
             keys = conf["seal_keys"]
             if not isinstance(keys, list) or not keys:
                 raise ValueError("provide at least one sealed manifest key")
-            hour_path = hour.strftime("raw/profile=solar/dt=%Y-%m-%d/hour=%H")
+            hours = set()
+            seal_folders = set()
             for key in keys:
-                parts = nonempty(key).split("/")
-                if (
-                    any(part in ("", ".", "..") for part in parts)
-                    or "/".join(parts[-5:-1]) != hour_path
-                    or not re.fullmatch(r"_SEALED-[^/]+\.json", parts[-1])
-                ):
-                    raise ValueError("seal_keys must point to solar seal files for the chosen hour")
+                key_hour = archive_hour(key)
+                folder, _, name = key.rpartition("/")
+                if not re.fullmatch(r"_SEALED-[^/]+\.json", name):
+                    raise ValueError("seal_keys must point to solar seal files")
+                hours.add(key_hour)
+                seal_folders.add(folder)
             if len(set(keys)) != len(keys):
                 raise ValueError("seal_keys contains a duplicate")
+            last_hour = max(hours)
+            if min(hours) != hour or last_hour - hour != timedelta(hours=len(hours) - 1):
+                raise ValueError("seal_keys must cover consecutive UTC hours starting at hour")
 
             supersedes = input_version(conf.get("supersedes_input_id"))
             supplement = conf.get("supplement")
             if supplement is not None:
                 prefix, _, name = nonempty(supplement["key"]).rpartition("/")
-                late_folders = {
-                    key.rsplit("/", 1)[0].removesuffix(hour_path) + hour_path.replace("raw/", "raw-late/", 1)
-                    for key in keys
-                }
+                late_folders = set()
+                for folder in seal_folders:
+                    raw_prefix, profile, day, partition = folder.rsplit("/", 3)
+                    late_folders.add("/".join((raw_prefix.removesuffix("raw") + "raw-late", profile, day, partition)))
                 digest = nonempty(supplement["sha256"])
                 if (
                     supersedes is None or prefix not in late_folders
                     or not re.fullmatch(r"_SUPPLEMENT-[A-Za-z0-9_-]+\.json", name)
                     or not re.fullmatch(r"[a-f0-9]{64}", digest)
                 ):
-                    raise ValueError("supplement requires a correction parent, a same-hour key and its SHA-256")
+                    raise ValueError("supplement requires a correction parent, a selected-hour key and its SHA-256")
                 supplement = (supplement["key"], digest)
 
             refs = conf["history_refs"]
@@ -150,7 +171,7 @@ class WindowRequest:
                 kw(baseline) if baseline is not None else None,
                 nonempty(reference) if reference is not None else None, period,
                 input_version(conf.get("expected_input_id")),
-                supersedes, history_source, supplement,
+                supersedes, history_source, supplement, last_hour,
             )
         except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError) as error:
             raise Blocked("invalid_run_configuration", f"Invalid settlement run configuration: {error}") from None
@@ -194,8 +215,14 @@ def select_control(request, events):
         if len(received) != 1 or len({command[0] for command in commands}) != 1:
             raise ValueError("conflicting instructions or multiple commands for the selected asset")
         start, end, status = next(iter(received))
-        if status != "accepted" or not request.hour <= start < end <= request.hour_end:
-            raise ValueError("select an accepted instruction contained in the sealed hour")
+        last_hour = request.last_hour or request.hour
+        if (
+            status != "accepted"
+            or not request.hour <= start < request.hour_end
+            or not last_hour < end <= request.sealed_until
+            or start >= end
+        ):
+            raise ValueError("select an accepted instruction covered by exactly the selected sealed hours")
 
         acknowledged = {command for command in commands if command[2] == "acked"}
         final = acknowledged or commands
@@ -273,6 +300,10 @@ def reconcile(request, events, readings, seal_hashes, files):
     if request.supplement is not None:
         key, digest = request.supplement
         inputs["supplement"] = {"key": key, "sha256": digest}
+    archive_fields = {}
+    if request.sealed_until != request.hour_end:
+        archive_fields = {"sealed_until": utc(request.sealed_until)}
+        inputs.update(archive_fields)
     identifier = "sha256:" + sha256(canonical_json(inputs).encode())
     if request.expected_input_id is not None and identifier != request.expected_input_id:
         raise Blocked("input_version_changed", "The sealed files or selected history differ from the expected input version")
@@ -286,6 +317,7 @@ def reconcile(request, events, readings, seal_hashes, files):
         "command_id": command_id,
         "effective_from": utc(effective_from) if effective_from is not None else None,
         "sealed_hour": utc(request.hour),
+        **archive_fields,
         "decision": "pending" if reason else ("compliant" if measured_reduction >= reduction else "non_compliant"),
         "details": {
             "reason": reason,

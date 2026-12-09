@@ -89,7 +89,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history-schema", required=True)
     parser.add_argument("--garage-copy", type=Path, required=True, help="local copy rooted at Garage object keys")
-    parser.add_argument("--hour", required=True, help="sealed hour start with a timezone")
+    parser.add_argument("--hour", required=True, help="first sealed hour start with a timezone")
     parser.add_argument("--instruction-id", required=True)
     parser.add_argument("--asset-id", required=True)
     parser.add_argument("--seal-key", action="append", required=True)

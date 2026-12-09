@@ -2,12 +2,13 @@
 
 import asyncio
 from collections import defaultdict
+from datetime import timedelta
 import json
 import os
 import re
 from urllib.parse import urlsplit
 
-from jammy_b1_settlement.settlement import Blocked, Retryable, kw, nonempty, sha256, timestamp
+from jammy_b1_settlement.settlement import Blocked, Retryable, archive_hour, kw, nonempty, sha256, timestamp
 
 
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -128,7 +129,8 @@ def sealed_metering(request, read):
             raw = read_limited(seal_key, MAX_JSON_BYTES)
             seal_hashes[seal_key] = sha256(raw)
             seal = json_object(raw, "invalid_seal")
-            if min(timestamp(seal["sealed_at"]), timestamp(seal["watermark"])) < request.hour_end:
+            seal_end = archive_hour(seal_key) + timedelta(hours=1)
+            if min(timestamp(seal["sealed_at"]), timestamp(seal["watermark"])) < seal_end:
                 raise ValueError("seal predates the end of the chosen hour")
             keys = seal["files"]
             if not isinstance(keys, list) or not keys or type(seal["rows"]) is not int or seal["rows"] < 0:
@@ -158,7 +160,8 @@ def sealed_metering(request, read):
             entries = supplement["files"]
             if (
                 type(supplement["version"]) is not int or supplement["version"] != 1
-                or timestamp(supplement["hour"]) != request.hour or supplement["asset_id"] != request.asset_id
+                or timestamp(supplement["hour"]) != archive_hour(supplement_key, late=True)
+                or supplement["asset_id"] != request.asset_id
                 or supplement["base_seals"] != seal_hashes or not isinstance(entries, list) or not entries
             ):
                 raise Blocked("invalid_supplement", "Supplement must match the selected asset, hour and original seals")
@@ -176,6 +179,8 @@ def sealed_metering(request, read):
 
         files = {}
         for key in sorted(manifests, key=lambda key: (key in late_keys, key)):
+            file_hour = archive_hour(key, late=key in late_keys)
+            file_end = file_hour + timedelta(hours=1)
             manifest, manifest_hash = manifests[key]
             content = read_limited(key, MAX_PARQUET_BYTES)
             digest = sha256(content)
@@ -197,7 +202,7 @@ def sealed_metering(request, read):
                         last = max(last, instant) if last else instant
                         if (
                             row["profile"] != "solar" or row["schema_version"] != manifest["schema_version"]
-                            or not request.hour <= instant < request.hour_end
+                            or not file_hour <= instant < file_end
                         ):
                             raise ValueError("Parquet contains a row outside its declared version, profile or hour")
                         if row["routing_key"] == request.asset_id:

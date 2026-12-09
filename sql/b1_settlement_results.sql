@@ -14,6 +14,7 @@ CREATE TABLE :"settlement_schema".b1_settlement_results (
     command_id text NOT NULL CHECK (command_id <> ''),
     effective_from timestamptz,
     sealed_hour timestamptz NOT NULL,
+    sealed_until timestamptz,
     decision text NOT NULL CHECK (decision IN ('compliant', 'non_compliant', 'pending')),
     details jsonb NOT NULL,
     first_run_id text NOT NULL,
@@ -25,7 +26,18 @@ CREATE TABLE :"settlement_schema".b1_settlement_results (
             (instruction_id, asset_id, valid_from, valid_until, input_id),
     CHECK (valid_from < valid_until),
     CHECK (date_trunc('hour', sealed_hour AT TIME ZONE 'UTC') = sealed_hour AT TIME ZONE 'UTC'),
-    CHECK (valid_from >= sealed_hour AND valid_until <= sealed_hour + interval '1 hour'),
+    CONSTRAINT b1_settlement_results_archive_window_check CHECK (
+        valid_from >= sealed_hour
+        AND valid_from < sealed_hour + interval '1 hour'
+        AND valid_until <= COALESCE(sealed_until, sealed_hour + interval '1 hour')
+        AND (
+            sealed_until IS NULL OR (
+                sealed_until > sealed_hour + interval '1 hour'
+                AND valid_until > sealed_until - interval '1 hour'
+                AND date_trunc('hour', sealed_until AT TIME ZONE 'UTC') = sealed_until AT TIME ZONE 'UTC'
+            )
+        )
+    ),
     CHECK (effective_from IS NULL OR effective_from >= valid_from),
     CHECK (decision = 'pending' OR (effective_from IS NOT NULL AND effective_from < valid_until)),
     CHECK (

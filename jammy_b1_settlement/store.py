@@ -19,19 +19,21 @@ def persist(connection, schema, result, supersedes_input_id, run_id):
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (canonical_json([schema, *key]),),
         )
         cursor.execute(sql.SQL("""
-            SELECT input_id, supersedes_input_id, command_id, effective_from, sealed_hour, decision, details
+            SELECT input_id, supersedes_input_id, command_id, effective_from, sealed_hour, sealed_until,
+                   decision, details
             FROM {}
             WHERE instruction_id = %s AND asset_id = %s AND valid_from = %s AND valid_until = %s
             """).format(table), key)
         versions = {row[0]: row[1:] for row in cursor.fetchall()}
         prior = versions.get(result["input_id"])
         if prior is not None:
-            parent, command, effective_from, hour, decision, details = prior
+            parent, command, effective_from, hour, sealed_until, decision, details = prior
             if (
                 (supersedes_input_id is not None and supersedes_input_id != parent)
                 or command != result["command_id"]
                 or (utc(effective_from) if effective_from is not None else None) != result["effective_from"]
                 or utc(hour) != result["sealed_hour"]
+                or (utc(sealed_until) if sealed_until is not None else None) != result.get("sealed_until")
                 or decision != result["decision"]
                 or details != result["details"]
             ):
@@ -47,12 +49,12 @@ def persist(connection, schema, result, supersedes_input_id, run_id):
         cursor.execute(sql.SQL("""
             INSERT INTO {} (
                 instruction_id, asset_id, valid_from, valid_until, input_id, supersedes_input_id,
-                command_id, effective_from, sealed_hour, decision, details, first_run_id
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                command_id, effective_from, sealed_hour, sealed_until, decision, details, first_run_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """).format(table), (
                 *key, result["input_id"], supersedes_input_id, result["command_id"],
-                result["effective_from"], result["sealed_hour"], result["decision"],
-                Jsonb(result["details"]), run_id,
+                result["effective_from"], result["sealed_hour"], result.get("sealed_until"),
+                result["decision"], Jsonb(result["details"]), run_id,
             ))
         return 1
 
