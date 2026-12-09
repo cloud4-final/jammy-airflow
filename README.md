@@ -62,7 +62,7 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
 
 ## B1 정산 DAG와 시험 스키마
 
-`b1_settlement`는 UTC 한 시간 안의 지시 한 건과 태양광 설비 한 대를 대조한다. Garage의 `_SEALED-*.json`이 지정한 Parquet와 객체별 `*.manifest.json`을 읽고 SHA-256·건수·스키마를 확인한다. 운영 검증은 `b1_control_history` DAG에서 JetStream 메시지를 이력 DB에 먼저 보존한 뒤, 정산 DAG가 `db-b1`에서 같은 이력을 읽는 순서로 진행한다. [마감 파일 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/BATCH_HANDOFF.md) · [제어 이벤트 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/CONTROL_EVENTS.md)
+`b1_settlement`는 지시 한 건과 태양광 설비 한 대를 대조한다. Garage의 시간별 `_SEALED-*.json`이 지정한 Parquet와 객체별 `*.manifest.json`을 읽고 SHA-256·건수·스키마와 파일의 UTC 시간대가 일치하는지 확인한다. 운영 검증은 `b1_control_history` DAG에서 JetStream 메시지를 이력 DB에 먼저 보존한 뒤, 정산 DAG가 `db-b1`에서 같은 이력을 읽는 순서로 진행한다. [마감 파일 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/BATCH_HANDOFF.md) · [제어 이벤트 계약](https://github.com/cloud4-final/jammy-application/blob/main/contracts/CONTROL_EVENTS.md)
 
 환경별 접속 설정을 Airflow LocalExecutor의 스케줄러에 연결한다.
 
@@ -92,6 +92,10 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
   ]
 }
 ```
+
+정각을 넘는 지시는 `hour`에 지시가 시작된 UTC 시간대를 지정하고, `seal_keys`에 지시 유효 구간이 걸치는 모든 시간대의 마감 키를 넣는다. 예를 들어 UTC 00:52–01:04라면 `hour=00:00Z`와 00시·01시 봉인 키를 쓴다. 종료 시각이 정각이면 적용 구간의 끝이 열린 구간이므로 그 직전까지의 봉인을 쓴다. 설비별 실행과 결과는 한 건씩 유지한다.
+
+기존 DB에는 결과 테이블 소유자가 [다중 시간대 마이그레이션](sql/b1_settlement_multi_hour.sql)을 적용한 뒤 새 DAG 이미지를 배포한다. 새 설치에는 `sql/b1_settlement_results.sql`을 쓴다. `sealed_hour`는 첫 봉인 시간대이고, `sealed_until`은 여러 시간대를 처리할 때 마지막 봉인의 종료 시각을 담는다. 기존 한 시간 실행의 입력 ID는 유지된다. [적용 전후 쿼리와 원복 절차](docs/settlement-multi-hour-migration.md)에 따라 DB와 DAG를 확인한다.
 
 시퀀스는 B1에 저장된 메시지의 스트림 번호다. `instruction.received`와 대상 설비의 `command.result`를 포함한다. 적용 구간은 `[max(valid_from, sent_at), valid_until)`이다. 감축량 판정을 하려면 검증된 `baseline_kw`, 그 근거인 `baseline_reference`, 계량 주기 `sample_period_seconds`를 지정한다. 시험 계산은 기준 출력에서 구간 내 계량 평균을 뺀 값과 설비의 지시 감축량을 비교한다. 기준 출력·계량 범위·ACK가 불충분하면 판정 보류와 사유를 저장한다.
 
@@ -149,6 +153,8 @@ Airflow·PyArrow 가상환경에서 `requirements-settlement.txt`를 설치하�
 ```sh
 python scripts/verify-local-settlement.py --postgres-bin /path/to/postgresql/bin
 ```
+
+`python scripts/verify-multi-hour-settlement.py --postgres-bin /path/to/postgresql/bin`으로 두 시간대 정산, 기존 테이블 마이그레이션, 동일 입력 재실행을 격리된 PostgreSQL에서 확인한다.
 
 시험은 계약 형식의 로컬 Parquet·manifest·제어 이벤트와 임시 Unix 소켓의 PostgreSQL을 사용한다. Airflow 같은 Run의 재시도, 동일 입력 재실행, 커밋 직후 응답 유실, 영구 장애·해시 불일치, 동시 저장과 정정 버전을 확인한다. 별도 시험 DB에서는 권한 분리 후 쓰기 계정으로 저장·재실행·정정을 검증하고 대상 테이블의 DDL과 수정·삭제가 거부되는지 확인한다. 결과는 임시 폴더의 `settlement-summary.json`에 남긴다.
 
