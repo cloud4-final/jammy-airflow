@@ -111,7 +111,7 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
 
 ### 운영 이력 적재 DAG
 
-`b1_control_history`는 수동 시험용이며 일시정지로 등록된다. 운영자가 미리 준비한 durable pull consumer에 연결하고, 한 Run에서 consumer당 최대 25건을 읽는다. 정상 메시지는 원본 행과 B1 시퀀스 참조를 함께 커밋한 뒤 ACK를 확인한다. 같은 ID에 다른 본문이나 잘못된 입력은 [격리 테이블](sql/b1_control_history_quarantine.sql)에 원본 바이트·스트림·시퀀스·오류 코드·SHA-256을 커밋한 뒤 ACK하고 다음 건을 읽는다. 격리에는 `(stream, stream_sequence, payload_sha256)`를 사용하므로 재전달돼도 한 행만 남는다. 격리된 데이터는 정산 입력을 조회하는 테이블에 들어가지 않는다.
+`b1_control_history`는 일시정지로 등록되고, 기본값은 수동 실행이다. 스케줄러와 DAG 프로세서에 `B1_CONTROL_HISTORY_SCHEDULE`(예: `*/2 * * * *`)을 주면 그 주기로 자동 실행된다. 동시 실행은 1개, 밀린 회차는 건너뛰며 한 Run은 90초를 넘기면 실패로 끝난다. 운영자가 미리 준비한 durable pull consumer에 연결하고, 한 Run에서 consumer당 최대 25건을 읽는다. 정상 메시지는 원본 행과 B1 시퀀스 참조를 함께 커밋한 뒤 ACK를 확인한다. 같은 ID에 다른 본문이나 잘못된 입력은 [격리 테이블](sql/b1_control_history_quarantine.sql)에 원본 바이트·스트림·시퀀스·오류 코드·SHA-256을 커밋한 뒤 ACK하고 다음 건을 읽는다. 격리에는 `(stream, stream_sequence, payload_sha256)`를 사용하므로 재전달돼도 한 행만 남는다. 격리된 데이터는 정산 입력을 조회하는 테이블에 들어가지 않는다.
 
 정상 저장이나 격리 저장에 실패하면 ACK 없이 오류를 처리한다. 일시적 DB 오류는 Airflow 재시도 대상이다. 전송 후 ACK 확인이 끊긴 메시지는 재수신할 때 기존 정상 행·참조 또는 격리 행을 재사용한다. 연결·권한·설정 오류는 이벤트의 영구 오류와 따로 처리한다. 격리 발생은 `B1_HISTORY_QUARANTINED` 로그의 참조와 오류 코드를 사용해 조사한다. 원본은 격리 테이블의 접근 권한으로 관리한다.
 
@@ -123,6 +123,7 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
 | `B1_CONTROL_HISTORY_NATS_USER`, `B1_CONTROL_HISTORY_NATS_PASSWORD` | 적재 계정 사용자명과 비밀번호를 Secret에서 함께 전달한다. 기존 자격 증명이 포함된 URL 방식도 지원한다. |
 | `B1_CONTROL_HISTORY_CONSUMERS` | 스트림 → 사전에 생성된 consumer 매핑. 형식 예시 `{"evt-instruction":"b1-history-instructions","evt-status":"b1-history-status"}`. |
 | `B1_CONTROL_HISTORY_SCHEMA` | 담당자가 적용한 적재 스키마. 정산에서 같은 스키마를 조회한다. |
+| `B1_CONTROL_HISTORY_SCHEDULE` | 선택. 이력 DAG 실행 주기(cron). 비우면 수동 실행만 한다. |
 | `B1_CONTROL_HISTORY_WRITER_DSN` | 해당 스키마의 `USAGE`와 이력·참조·격리 테이블의 `SELECT`·`INSERT`를 가진 적재 계정 DSN. Secret을 사용한다. |
 
 이력 스키마에 `b1_control_history.sql`을 처음 적용한 뒤 같은 스키마에 `b1_control_history_quarantine.sql`을 적용한다. 기존 이력 스키마에는 격리 SQL만 추가한다. 적재 계정은 지정 consumer의 `CONSUMER.INFO`, `CONSUMER.MSG.NEXT`, 해당 consumer의 ACK와 응답 수신에 필요한 권한을 사용한다. consumer는 명시적 ACK 설정을 사용한다. 정산 계정에는 정상 원본·참조 테이블의 `SELECT`를 부여한다. 현재 Helm 시험 설정은 기존 직접 조회 시험용이다. 공유 환경 배포 전에는 실제 B1 수신 스트림, consumer 설정, 격리 보존·처리 기준, 이력 스키마·권한을 확인한다.

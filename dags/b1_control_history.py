@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import logging
+import os
 
 from airflow.sdk import dag, task
 from airflow.sdk.exceptions import AirflowFailException
@@ -12,13 +13,23 @@ from jammy_b1_settlement.settlement import Blocked, Retryable, canonical_json
 
 logger = logging.getLogger(__name__)
 
+# Empty or unset keeps the DAG manual-only. Set a cron expression such as "*/2 * * * *"
+# on the scheduler and DAG processor to run it automatically.
+SCHEDULE_ENV = "B1_CONTROL_HISTORY_SCHEDULE"
+
+
+def history_schedule():
+    value = os.getenv(SCHEDULE_ENV, "").strip()
+    return value or None
+
 
 @dag(
     dag_id="b1_control_history",
-    schedule=None,
+    schedule=history_schedule(),
     start_date=datetime(2026, 11, 30, tzinfo=timezone.utc),
     catchup=False,
     max_active_runs=1,
+    dagrun_timeout=timedelta(seconds=90),
     is_paused_upon_creation=True,
     tags=["jammy", "b1", "control-history"],
 )
