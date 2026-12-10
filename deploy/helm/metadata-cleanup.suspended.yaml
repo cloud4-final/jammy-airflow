@@ -1,0 +1,59 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: airflow-b1-metadata-cleanup
+  namespace: airflow-test
+  labels:
+    app.kubernetes.io/component: metadata-cleanup
+spec:
+  schedule: "0 4 * * *"
+  timeZone: Asia/Seoul
+  suspend: true
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/component: metadata-cleanup
+        spec:
+          automountServiceAccountToken: false
+          nodeSelector:
+            jammy.io/airflow: "true"
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 50000
+            runAsGroup: 0
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: metadata-cleanup
+              image: ghcr.io/cloud4-final/jammy-airflow@sha256:dda2a53161744b2b656e810b7c35ca8b8a6f56386d6dc1b1cc66e050941cfa08
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-ec"]
+              args:
+                - |
+                  cutoff="$(python -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=14)).replace(microsecond=0).isoformat())')"
+                  exec airflow db clean \
+                    --clean-before-timestamp "$cutoff" \
+                    --tables dag_run,task_instance,log,job \
+                    --skip-archive --batch-size 500 --error-on-cleanup-failure -y
+              env:
+                - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
+                  valueFrom:
+                    secretKeyRef:
+                      name: airflow-b1-bootstrap
+                      key: connection
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests: {cpu: 25m, memory: 128Mi}
+                limits: {cpu: "1", memory: 512Mi}
