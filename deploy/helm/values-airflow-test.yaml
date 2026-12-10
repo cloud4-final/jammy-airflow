@@ -24,7 +24,17 @@ jwtSecretName: example-airflow-bootstrap
 redis:
   enabled: false
 statsd:
-  enabled: false
+  enabled: true
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 128Mi}
+  extraMappings:
+    - match: airflow.ti.finish.*.*.*
+      name: "airflow_ti_finish"
+      labels:
+        dag_id: "$1"
+        task_id: "$2"
+        state: "$3"
 triggerer:
   enabled: false
 networkPolicies:
