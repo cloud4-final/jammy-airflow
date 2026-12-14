@@ -8,6 +8,10 @@ import json
 import re
 
 
+MAX_METERING_GAP_TOLERANCE_MS = 500
+METERING_GAP_POLICY_VERSION = 1
+
+
 class SettlementError(Exception):
     def __init__(self, code, reason):
         self.code = code
@@ -91,6 +95,7 @@ class WindowRequest:
     history_source: str = "jetstream"
     supplement: tuple[str, str] | None = None
     last_hour: datetime | None = None
+    metering_gap_tolerance_ms: int = 0
 
     @property
     def hour_end(self):
@@ -165,13 +170,18 @@ class WindowRequest:
             period = conf.get("sample_period_seconds")
             if period is not None and (type(period) is not int or not 1 <= period <= 3600):
                 raise ValueError("sample_period_seconds must be an integer from 1 to 3600")
+            gap_tolerance = conf.get("metering_gap_tolerance_ms", 0)
+            if type(gap_tolerance) is not int or not 0 <= gap_tolerance <= MAX_METERING_GAP_TOLERANCE_MS:
+                raise ValueError("metering_gap_tolerance_ms must be an integer from 0 to 500")
+            if gap_tolerance and period != 5:
+                raise ValueError("metering_gap_tolerance_ms requires sample_period_seconds=5")
             return cls(
                 hour, nonempty(conf["instruction_id"]), nonempty(conf["asset_id"]),
                 tuple(sorted(keys)), tuple(sorted(sources)),
                 kw(baseline) if baseline is not None else None,
                 nonempty(reference) if reference is not None else None, period,
                 input_version(conf.get("expected_input_id")),
-                supersedes, history_source, supplement, last_hour,
+                supersedes, history_source, supplement, last_hour, metering_gap_tolerance_ms=gap_tolerance,
             )
         except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError) as error:
             raise Blocked("invalid_run_configuration", f"Invalid settlement run configuration: {error}") from None
@@ -242,14 +252,15 @@ def select_control(request, events):
         raise Blocked("invalid_control_history", f"Invalid control history: {error}") from None
 
 
-def covers_window(times, start, end, period):
+def covers_window(times, start, end, period, *, metering_gap_tolerance_ms=0):
     if not times or period is None:
         return False
     step = timedelta(seconds=period)
+    interior_limit = step + timedelta(milliseconds=metering_gap_tolerance_ms)
     return (
         times[0] - start < step
         and end - times[-1] <= step
-        and all(later - earlier <= step for earlier, later in zip(times, times[1:]))
+        and all(later - earlier <= interior_limit for earlier, later in zip(times, times[1:]))
     )
 
 
@@ -262,6 +273,7 @@ def reconcile(request, events, readings, seal_hashes, files):
         if effective_from is not None and effective_from <= instant < end
     )
     count = len(samples)
+    sample_times = [instant for instant, _ in samples]
     average = sum(value for _, value in samples) / count if count else None
     baseline = request.baseline_kw
     measured_reduction = baseline - average if average is not None and baseline is not None else None
@@ -281,7 +293,10 @@ def reconcile(request, events, readings, seal_hashes, files):
         reason = "reduction_exceeds_baseline"
     elif request.sample_period_seconds is None:
         reason = "measurement_cadence_missing"
-    elif not covers_window([instant for instant, _ in samples], effective_from, end, request.sample_period_seconds):
+    elif not covers_window(
+        sample_times, effective_from, end, request.sample_period_seconds,
+        metering_gap_tolerance_ms=request.metering_gap_tolerance_ms,
+    ):
         reason = "incomplete_metering"
 
     inputs = {
@@ -297,6 +312,21 @@ def reconcile(request, events, readings, seal_hashes, files):
         "baseline_reference": request.baseline_reference,
         "sample_period_seconds": request.sample_period_seconds,
     }
+    metering_diagnostics = {}
+    if request.metering_gap_tolerance_ms:
+        inputs["metering_gap_policy"] = {
+            "version": METERING_GAP_POLICY_VERSION,
+            "tolerance_ms": request.metering_gap_tolerance_ms,
+        }
+        gaps = [later - earlier for earlier, later in zip(sample_times, sample_times[1:])]
+        longest = max(gaps, default=None)
+        nominal = timedelta(seconds=request.sample_period_seconds)
+        limit = nominal + timedelta(milliseconds=request.metering_gap_tolerance_ms)
+        metering_diagnostics["metering_gap_diagnostics"] = {
+            "max_interval_ms": longest / timedelta(milliseconds=1) if longest is not None else None,
+            "intervals_over_nominal": sum(gap > nominal for gap in gaps),
+            "intervals_over_limit": sum(gap > limit for gap in gaps),
+        }
     if request.supplement is not None:
         key, digest = request.supplement
         inputs["supplement"] = {"key": key, "sha256": digest}
@@ -328,5 +358,6 @@ def reconcile(request, events, readings, seal_hashes, files):
             "observed_average_kw": str(average) if average is not None else None,
             "observed_reduction_kw": str(measured_reduction) if measured_reduction is not None else None,
             "meter_count": count,
+            **metering_diagnostics,
         },
     }
