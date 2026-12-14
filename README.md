@@ -99,6 +99,10 @@ helm template airflow-b1 airflow --repo https://airflow.apache.org --version 1.2
 
 시퀀스는 B1에 저장된 메시지의 스트림 번호다. `instruction.received`와 대상 설비의 `command.result`를 포함한다. 적용 구간은 `[max(valid_from, sent_at), valid_until)`이다. 감축량 판정을 하려면 검증된 `baseline_kw`, 그 근거인 `baseline_reference`, 계량 주기 `sample_period_seconds`를 지정한다. 시험 계산은 기준 출력에서 구간 내 계량 평균을 뺀 값과 설비의 지시 감축량을 비교한다. 기준 출력·계량 범위·ACK가 불충분하면 판정 보류와 사유를 저장한다.
 
+R2와 같은 5초 시험에서 확인된 시각 편차를 허용하려면 실행 설정에 `"sample_period_seconds": 5`와 `"metering_gap_tolerance_ms": 500`을 지정한다. 허용치는 0–500ms 정수이며, 생략하거나 0이면 기존 검사·입력 ID가 유지된다. 양끝 검사에는 5초를 유지하고 연속 표본 사이만 최대 5.5초로 검사한다. 더 긴 공백에서는 `incomplete_metering`으로 보류한다. 표본의 시간·값과 감축 산식은 그대로 사용한다.
+
+허용치를 사용한 실행은 `details.inputs.metering_gap_policy`에 검사 버전과 허용치를 기록해 입력 ID 계산에 포함한다. `details.metering_gap_diagnostics`에는 최대 간격과 명목 주기·허용 한도 초과 횟수를 기록한다. 재실행에는 처음과 같은 허용치와 `expected_input_id`를 사용한다. 이미 저장한 판정을 다른 허용치로 다시 평가할 때는 기존 정정 절차를 따른다.
+
 입력 확인과 결과 저장은 별도 태스크다. 저장 재시도는 같은 Run에서 앞 태스크가 만든 입력 버전과 결과를 그대로 사용한다. 일시 장애는 처음 이후 최대 두 번 재시도하고, 한도까지 실패하면 `replay_pending`을 로그에 남긴다. 해시·스키마·권한·결과 충돌은 재시도 없이 `blocked`를 기록한다. 웹훅을 연결하면 최종 실패도 발송한다.
 
 같은 입력은 결과 내용까지 일치하면 추가 저장 0건으로 끝난다. 결과에 기록된 `input_id`를 재실행의 `expected_input_id`로 넘기면 원본 교체를 감지할 수 있다. 정정 입력을 저장할 때는 `supersedes_input_id`로 현재 버전을 지정하고 이전 행을 보존한다.
