@@ -1,0 +1,36 @@
+\set ON_ERROR_STOP on
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+SET LOCAL lock_timeout = '5s';
+
+-- Serialize this tool's restores so two requests cannot both pass the empty check.
+SELECT pg_catalog.pg_advisory_xact_lock(874694478355846010);
+
+SELECT
+    pg_catalog.current_database() = :'expected_database'
+    AND COALESCE(pg_catalog.host(pg_catalog.inet_server_addr()),
+                 pg_catalog.current_setting('unix_socket_directories')) = :'expected_host'
+    AND pg_catalog.current_setting('port')::integer = :'expected_port'::integer
+    AND pg_catalog.current_setting('server_version_num')::integer / 10000 = :'expected_major'::integer
+    AND NOT pg_catalog.pg_is_in_recovery()
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_namespace
+        WHERE nspname NOT IN ('pg_catalog', 'information_schema', 'public')
+          AND nspname !~ '^pg_'
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class
+        WHERE relnamespace = pg_catalog.to_regnamespace('public')
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_proc
+        WHERE pronamespace = pg_catalog.to_regnamespace('public')
+    )
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql')
+    AS restore_target_ok \gset
+
+\if :restore_target_ok
+\else
+DO $$ BEGIN
+    RAISE EXCEPTION 'Restore refused: target does not match the approved empty test database.';
+END $$;
+\endif
