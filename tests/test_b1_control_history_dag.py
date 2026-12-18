@@ -103,20 +103,23 @@ class TakeoverConfigurationTest(unittest.TestCase):
         self.assertEqual(second.args[2], {"control-a": "history-a"})
         self.assertIsNone(second.kwargs["expected_site"])
 
-    def test_takeover_domain_must_be_explicit_and_valid(self):
-        key = "B1_TAKEOVER_CONTROL_HISTORY_DOMAIN"
-        for value in (None, "jammy-b.invalid"):
-            with self.subTest(domain=value):
-                env = self.env.copy()
-                if value is None:
-                    del env[key]
-                else:
-                    env[key] = value
-                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
-                    history_ingest, "settlement_connection",
-                ) as connection, self.assertRaises(Blocked):
-                    history_ingest.archive_pending_history(takeover=True)
-                connection.assert_not_called()
+    def test_takeover_can_use_the_shared_domain(self):
+        del self.env["B1_TAKEOVER_CONTROL_HISTORY_DOMAIN"]
+        self.env["B1_JETSTREAM_DOMAIN"] = "jammy-b"
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(
+            history_ingest, "settlement_connection",
+        ), mock.patch.object(history_ingest, "_archive_history", new_callable=mock.AsyncMock) as archive:
+            history_ingest.archive_pending_history(takeover=True)
+        self.assertEqual(archive.await_args.args[1], "jammy-b")
+
+    def test_takeover_rejects_an_invalid_domain_override(self):
+        self.env["B1_TAKEOVER_CONTROL_HISTORY_DOMAIN"] = "jammy-b.invalid"
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(
+            history_ingest, "settlement_connection",
+        ) as connection, self.assertRaises(Blocked) as raised:
+            history_ingest.archive_pending_history(takeover=True)
+        self.assertEqual(raised.exception.code, "invalid_takeover_history_domain")
+        connection.assert_not_called()
 
 
 class TakeoverDeliveryTest(unittest.IsolatedAsyncioTestCase):
