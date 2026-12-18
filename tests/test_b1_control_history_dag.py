@@ -66,6 +66,8 @@ class TakeoverConfigurationTest(unittest.TestCase):
             "B1_CONTROL_HISTORY_WRITER_DSN": "dbname=local_trial",
             "B1_CONTROL_HISTORY_SCHEMA": "trial",
             "B1_CONTROL_HISTORY_CONSUMERS": '{"control-a":"history-a"}',
+            "B1_JETSTREAM_DOMAIN": "jammy-a",
+            "B1_TAKEOVER_CONTROL_HISTORY_DOMAIN": "jammy-b",
             "B1_TAKEOVER_CONTROL_HISTORY_STREAM": "control-b",
             "B1_TAKEOVER_CONTROL_HISTORY_CONSUMER": "history-b",
         }
@@ -94,10 +96,27 @@ class TakeoverConfigurationTest(unittest.TestCase):
             history_ingest.archive_pending_history(takeover=True)
             history_ingest.archive_pending_history()
         first, second = archive.await_args_list
+        self.assertEqual(first.args[1], "jammy-b")
         self.assertEqual(first.args[2], {"control-b": "history-b"})
         self.assertEqual(first.kwargs["expected_site"], "jammy-b")
+        self.assertEqual(second.args[1], "jammy-a")
         self.assertEqual(second.args[2], {"control-a": "history-a"})
         self.assertIsNone(second.kwargs["expected_site"])
+
+    def test_takeover_domain_must_be_explicit_and_valid(self):
+        key = "B1_TAKEOVER_CONTROL_HISTORY_DOMAIN"
+        for value in (None, "jammy-b.invalid"):
+            with self.subTest(domain=value):
+                env = self.env.copy()
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                    history_ingest, "settlement_connection",
+                ) as connection, self.assertRaises(Blocked):
+                    history_ingest.archive_pending_history(takeover=True)
+                connection.assert_not_called()
 
 
 class TakeoverDeliveryTest(unittest.IsolatedAsyncioTestCase):
