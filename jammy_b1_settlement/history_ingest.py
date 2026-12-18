@@ -42,6 +42,7 @@ def archive_pending_history(*, takeover=False):
     dsn = required_env("B1_CONTROL_HISTORY_WRITER_DSN")
     schema = required_env("B1_CONTROL_HISTORY_SCHEMA")
     consumers = json_object(required_env("B1_CONTROL_HISTORY_CONSUMERS"), "invalid_history_consumers")
+    domain = os.environ.get("B1_JETSTREAM_DOMAIN") or None
     if not consumers or any(
         not NATS_NAME.fullmatch(stream) or not isinstance(consumer, str) or not NATS_NAME.fullmatch(consumer)
         for stream, consumer in consumers.items()
@@ -50,6 +51,9 @@ def archive_pending_history(*, takeover=False):
     if takeover:
         stream = required_env("B1_TAKEOVER_CONTROL_HISTORY_STREAM")
         consumer = required_env("B1_TAKEOVER_CONTROL_HISTORY_CONSUMER")
+        domain = required_env("B1_TAKEOVER_CONTROL_HISTORY_DOMAIN")
+        if not NATS_NAME.fullmatch(domain):
+            raise Blocked("invalid_takeover_history_domain", "Configure a valid JetStream domain for B takeover")
         if stream in consumers or not NATS_NAME.fullmatch(stream) or not NATS_NAME.fullmatch(consumer):
             raise Blocked(
                 "invalid_takeover_history_consumer",
@@ -68,7 +72,6 @@ def archive_pending_history(*, takeover=False):
     if (user is not None or password is not None) and not (user and password):
         raise Blocked("invalid_history_nats_auth", "Configure both JetStream username and password")
 
-    domain = os.environ.get("B1_JETSTREAM_DOMAIN") or None
     with settlement_connection(dsn=dsn) as connection:
         return asyncio.run(_archive_history(
             url, domain, consumers, connection, schema, user=user, password=password,
