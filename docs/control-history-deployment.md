@@ -2,6 +2,23 @@
 
 `b1_control_history`는 JetStream에서 지시·ACK를 읽어 DB에 보존한다. `b1_settlement`는 보존된 정상 이력과 같은 시간 구간의 마감 계량을 대조한다. 첫 시험은 수동 실행으로 진행한다.
 
+## B 인수 이력의 별도 적재
+
+`b1_takeover_control_history`는 기존 이력 DAG와 별도 실행된다. 최초 생성 시 일시정지 상태다. 승인된 B 제어 스트림이 B1의 현재 JetStream 접속과 도메인에서 조회되는지 확인하고, 해당 스트림에 새 durable pull consumer와 명시적 ACK 권한을 준비한다. 기존 `B1_CONTROL_HISTORY_CONSUMERS`의 A 스트림은 그대로 둔다.
+
+| 배포 값 | 용도 |
+| --- | --- |
+| `B1_TAKEOVER_CONTROL_HISTORY_ENABLED` | 기본 비활성. `true`를 명시해야 수동·예약 실행 모두 적재한다. |
+| `B1_TAKEOVER_CONTROL_HISTORY_STREAM` | 기존 정기 적재 매핑과 분리한 승인된 B 제어 스트림 이름. |
+| `B1_TAKEOVER_CONTROL_HISTORY_CONSUMER` | 지정 스트림에서만 쓰는 승인된 durable pull consumer 이름. |
+| `B1_TAKEOVER_CONTROL_HISTORY_SCHEDULE` | 활성화 후 사용할 별도 cron. 비워 두면 첫 회차를 수동 실행할 수 있다. |
+
+스케줄러·DAG 프로세서·작업 실행기에 필요한 값을 동일한 Git 관리 배포 설정으로 배포한다. 접속 인증은 기존 Secret 참조를 사용하고, 실제 권한 범위를 적용 전에 확인한다. 차트의 환경 변수 목록이 교체될 수 있으므로 최종 렌더에서 A 적재와 정산에 필요한 기존 항목의 보존 여부를 확인한다.
+
+첫 회차에는 별도 시험 스트림과 격리 B1 DB를 사용한다. `jammy-b`가 아닌 이벤트는 커밋·ACK 없이 적재를 차단한다. 정상 B 이벤트는 DB 커밋 후 ACK를 보내고, 동일 이벤트 재전달에서 이벤트 행이 늘지 않는지 확인한다. 정산 참조에는 실제 브로커가 발급한 스트림·순번을 사용한다. B 스트림 또는 consumer 조회 실패 중에도 정기 A DAG가 성공하는지 별도로 관측한다.
+
+중지할 때는 B 전용 DAG를 일시정지하고 배포 설정의 활성값을 제거한다. 원래 이미지로 돌아가야 할 때는 Git에 기록된 승인 버전으로 되돌린다. 이미 저장한 A·B 이력과 브로커 참조는 보존한다.
+
 ## DB와 적재 권한
 
 1. 대상 DB와 전용 이력 스키마를 확인한다. 최초 설치에는 스키마 소유자가 [정상·참조 테이블](../sql/b1_control_history.sql)과 [격리 테이블](../sql/b1_control_history_quarantine.sql)을 순서대로 적용한다. 기존 설치는 [읽기 전용 사전 조회](../tools/b1-history-permissions-check.sql)로 테이블·소유권 상태를 확인하고 누락된 단계만 적용한다.
