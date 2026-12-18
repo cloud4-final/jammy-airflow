@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 from cryptography.fernet import Fernet
 
@@ -58,6 +59,21 @@ def connection(env, service):
     return {**env, "PGSERVICE": service}
 
 
+@contextmanager
+def source_snapshot(cwd, env):
+    command = ["psql", "-XqAt", "-f", TOOL / "source-snapshot.psql", "-f", "-"]
+    exporter = subprocess.Popen(command, cwd=cwd, env=connection(env, "source"),
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert select.select([exporter.stdout], [], [], 10)[0], "snapshot exporter did not respond"
+        snapshot_id = exporter.stdout.readline().strip()
+        assert SNAPSHOT.fullmatch(snapshot_id), snapshot_id
+        yield snapshot_id
+    finally:
+        exporter.communicate(input="ROLLBACK;\n", timeout=10)
+    assert exporter.returncode == 0
+
+
 def psql(env, service, statement):
     return run(["psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-c", statement], connection(env, service))
 
@@ -96,6 +112,10 @@ def seed_airflow(env, airflow, settings, password, connection_probe):
     run([*cli, "connections", "add", "b1-meta-lab", "--conn-type", "generic",
          "--conn-password", connection_probe], settings)
     psql(env, "source", """
+        CREATE ROLE lab_source_policy_role;
+        CREATE TABLE public.lab_policy_probe (value integer);
+        ALTER TABLE public.lab_policy_probe ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY lab_policy ON public.lab_policy_probe TO lab_source_policy_role USING (true);
         INSERT INTO dag_bundle (name) VALUES ('dags-folder') ON CONFLICT DO NOTHING;
         INSERT INTO dag (dag_id, is_paused, is_stale, bundle_name, timetable_type,
                          max_active_tasks, max_consecutive_failed_dag_runs, has_task_concurrency_limits)
@@ -109,10 +129,34 @@ def seed_airflow(env, airflow, settings, password, connection_probe):
         INSERT INTO task_instance (id, dag_id, task_id, run_id, map_index, try_number, pool, pool_slots, state)
         SELECT gen_random_uuid(), dag_id, 'lab_task', run_id, -1, 1, 'default_pool', 1, 'success'
         FROM dag_run;
+        INSERT INTO task_instance (id, dag_id, task_id, run_id, map_index, try_number, pool, pool_slots, state)
+        SELECT gen_random_uuid(), 'b1_settlement', 'lab_mapped', 'manual__lab_12', n, 1, 'default_pool', 1, 'success'
+        FROM generate_series(0, 100) AS n;
+        INSERT INTO job (job_type, state, latest_heartbeat) VALUES ('SchedulerJob', 'success', now() - interval '1 hour');
     """)
+    # The task-list API looks up the persisted DAG version for the run.
+    fixture = Path(settings["AIRFLOW_HOME"]) / "serialize-fixture.py"
+    fixture.write_text("""
+from airflow.models.serialized_dag import SerializedDagModel
+from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.sdk import DAG
+from airflow.serialization.serialized_objects import DagSerialization, LazyDeserializedDAG
+from airflow.utils.session import create_session
+
+with create_session() as session:
+    for dag_id in ("b1_control_history", "b1_settlement"):
+        with DAG(dag_id=dag_id, schedule=None) as dag:
+            EmptyOperator(task_id="lab_task")
+            if dag_id == "b1_settlement":
+                EmptyOperator(task_id="lab_mapped")
+        SerializedDagModel.write_dag(
+            LazyDeserializedDAG(data=DagSerialization.to_dict(dag)), "dags-folder", session=session
+        )
+""", encoding="utf-8")
+    run([airflow, fixture], settings)
 
 
-def verify_airflow_api(base, airflow, env, password, probe, original_keys):
+def verify_airflow_api(base, airflow, env, password, probe, original_keys, origin_file, verdict, changed):
     assert env["AIRFLOW__API__SECRET_KEY"] != original_keys[0]
     assert env["AIRFLOW__API_AUTH__JWT_SECRET"] != original_keys[1]
     check_connection = """
@@ -156,20 +200,33 @@ with create_session() as session:
                     time.sleep(0.25)
             else:
                 raise AssertionError("isolated Airflow API did not become ready")
-            assert health["scheduler"]["latest_scheduler_heartbeat"] is None
-            payload = json.dumps({"username": "b1-meta-lab", "password": password}).encode()
-            request = Request(f"{endpoint}/auth/token", data=payload, headers={"Content-Type": "application/json"})
-            with urlopen(request, timeout=10) as response:
-                token = json.load(response)["access_token"]
-            request = Request(
-                f"{endpoint}/api/v2/dags/~/dagRuns?limit=50",
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            with urlopen(request, timeout=10) as response:
-                runs = json.load(response)["dag_runs"]
-            settlement_runs = [run for run in runs if run["dag_id"] == "b1_settlement"]
-            assert len(runs) == 24 and len(settlement_runs) == 12
-            assert all(run["state"] == "success" for run in runs)
+            assert health["scheduler"]["latest_scheduler_heartbeat"] is not None
+            image_id = f"sha256:{'a' * 64}"
+
+            def verify(label, *, login=password, restored_image=image_id, success=False):
+                output = base / f"api-{label}.json"
+                completed = subprocess.run([sys.executable, TOOL / "verify-isolated-api.py", origin_file, verdict,
+                     "--api-url", endpoint, "--username", "b1-meta-lab",
+                     "--source-image-id", image_id, "--restored-image-id", restored_image,
+                     "--scheduler-pods", "0", "--dag-processor-pods", "0", "--triggerer-pods", "0",
+                     "--output", output],
+                    env={**env, "AIRFLOW_META_VERIFY_PASSWORD": login}, capture_output=True, timeout=90)
+                result = json.loads(output.read_text())
+                assert (completed.returncode == 0) == success and result["passed"] is success, result
+                assert password not in output.read_text()
+                return result["checks"]
+
+            assert all(verify("correct", success=True).values())
+            assert not verify("wrong-image", restored_image=f"sha256:{'b' * 64}")["image_digest"]
+            assert not verify("wrong-password", login="synthetic-wrong-password")["login"]
+            changed("UPDATE dag_run SET state='failed' WHERE dag_id='b1_settlement' AND run_id='manual__lab_12'")
+            assert not verify("changed-run")["runs"]
+            changed("UPDATE dag_run SET state='success' WHERE dag_id='b1_settlement' AND run_id='manual__lab_12'")
+            changed("UPDATE task_instance SET state='failed' WHERE task_id='lab_mapped' AND map_index=100")
+            assert not verify("changed-mapped-task")["tasks"]
+            changed("UPDATE task_instance SET state='success' WHERE task_id='lab_mapped' AND map_index=100")
+            changed("UPDATE job SET latest_heartbeat=clock_timestamp() WHERE job_type='SchedulerJob'")
+            assert not verify("new-heartbeat")["scheduler"]
         finally:
             api.terminate()
             api.wait(timeout=15)
@@ -210,13 +267,7 @@ def main():
         seed_airflow(env, args.airflow_python, origin_settings, password, connection_probe)
         print("PASS: Airflow 3.2.2 schema, FAB account and encrypted Connection fixture", flush=True)
 
-        snapshot_command = ["psql", "-XqAt", "-f", TOOL / "source-snapshot.psql", "-f", "-"]
-        exporter = subprocess.Popen(snapshot_command, cwd=base, env=connection(env, "source"),
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            assert select.select([exporter.stdout], [], [], 10)[0], "snapshot exporter did not respond"
-            snapshot_id = exporter.stdout.readline().strip()
-            assert SNAPSHOT.fullmatch(snapshot_id), snapshot_id
+        with source_snapshot(base, env) as snapshot_id:
             psql(env, "source", """
                 INSERT INTO dag_run (dag_id, run_id, run_type, run_after, logical_date, state)
                 VALUES ('b1_settlement', 'added_after_snapshot', 'manual', now(), now(), 'running')
@@ -225,18 +276,43 @@ def main():
             assert json.loads(origin_file.read_text())["dag_run_count"] == 24
             assert psql(env, "source", "SELECT count(*) FROM dag_run").strip() == "25"
             bundle = base / "bundle"
-            run(["bash", TOOL / "dump-and-hash.sh", snapshot_id, bundle], connection(env, "source"))
-        finally:
-            exporter.communicate(input="ROLLBACK;\n", timeout=10)
-        assert exporter.returncode == 0
-        run(["bash", TOOL / "dump-and-hash.sh", snapshot_id, base / "expired"], connection(env, "source"), success=False)
+            run(["bash", TOOL / "dump-and-hash.sh", snapshot_id, bundle, origin_file], connection(env, "source"))
+        second = base / "second"
+        second.mkdir()
+        with source_snapshot(second, env) as other_snapshot_id:
+            assert snapshot_id != other_snapshot_id
+            second_origin = second / "airflow-meta-source.json"
+            second_bundle = second / "bundle"
+            run(["bash", TOOL / "dump-and-hash.sh", other_snapshot_id, second_bundle, second_origin],
+                connection(env, "source"))
+            run(["bash", TOOL / "dump-and-hash.sh", other_snapshot_id, second / "mixed", origin_file],
+                connection(env, "source"), success=False)
+        trusted = base / "trusted-source-manifest.json"
+        shutil.copyfile(bundle / "dump-manifest.json", trusted)
+        run(["bash", TOOL / "dump-and-hash.sh", snapshot_id, base / "expired", origin_file],
+            connection(env, "source"), success=False)
         assert not (base / "expired" / "dump-manifest.json").exists()
         print("PASS: one snapshot under concurrent insert; expired snapshot rejected", flush=True)
 
-        def restore(service, location, database="restore_meta", major="16", success=True, archive=bundle):
+        def restore(service, location, database="restore_meta", major="16", success=True, archive=bundle,
+                    verification=None, manifest=trusted, expected_error=None):
             host, port = location
-            run(["bash", TOOL / "restore-isolated.sh", archive, host, str(port), database, major],
-                connection(env, service), success=success)
+            command = ["bash", TOOL / "restore-isolated.sh", archive, host, str(port), database, major,
+                       "--trusted-manifest", manifest, "--log-dir", base,
+                       "--transfer", "s3" if verification else "direct"]
+            if verification:
+                command.extend(["--s3-verdict", verification])
+            result = subprocess.run(command, env=connection(env, service), text=True, capture_output=True, timeout=120)
+            assert (result.returncode == 0) == success, result.stderr
+            if expected_error:
+                assert expected_error in result.stderr, result.stderr
+                log = Path(result.stderr.split("Private log: ", 1)[1].strip())
+                assert log.stat().st_mode & 0o777 == 0o600
+                return log.read_text()
+            if success:
+                receipt = Path(result.stdout.split("Restore receipt: ", 1)[1].strip())
+                assert (receipt.parent / "restore.log").stat().st_mode & 0o777 == 0o600
+                return receipt
 
         altered = base / "altered"
         shutil.copytree(bundle, altered)
@@ -245,32 +321,72 @@ def main():
             value = archive.read(1)
             archive.seek(0)
             archive.write(bytes([value[0] ^ 1]))
+        wrong_manifest = json.loads(trusted.read_text())
+        wrong_manifest["sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+        (altered / "dump-manifest.json").write_text(json.dumps(wrong_manifest))
         restore("target16", target16, success=False, archive=altered)
-        restore("target16", (source[0], target16[1]), success=False)
+        restore("target16", target16, success=False, archive=altered, manifest=altered / "dump-manifest.json")
+        restore("target16", target16, success=False, archive=second_bundle)
+        run(["bash", TOOL / "restore-isolated.sh", bundle, target16[0], str(target16[1]), "restore_meta"],
+            connection(env, "target16"), success=False)
+        upload, download = base / "upload.json", base / "download.json"
+        upload.write_text(json.dumps({"VersionId": "synthetic-source-version"}))
+        download.write_text(json.dumps({"VersionId": "synthetic-source-version", "ContentLength": file.stat().st_size}))
+        response = run([sys.executable, TOOL / "verify-metadata-copy.py", trusted, upload, download,
+                        bundle / "airflow-meta.dump"], env)
+        s3_verdict = base / "s3-verdict.json"
+        s3_verdict.write_text(response)
+        wrong_s3_verdict = base / "wrong-s3-verdict.json"
+        wrong_s3_verdict.write_text(json.dumps({**json.loads(response), "downloaded_sha256": "f" * 64}))
+        restore("target16", target16, success=False, verification=wrong_s3_verdict)
+        run(["bash", TOOL / "restore-isolated.sh", bundle, target16[0], str(target16[1]), "restore_meta",
+             "--trusted-manifest", trusted, "--log-dir", base, "--transfer", "s3"],
+            connection(env, "target16"), success=False)
+        wrong_target = restore("target16", (source[0], target16[1]), success=False,
+                               expected_error="target connection or guard failed")
+        assert "target does not match the approved empty test database" in wrong_target
         restore("target16", target16, database="wrong_name", success=False)
         restore("target16", (target16[0], source[1]), success=False)
         restore("target17", target17, success=False)
-        restore("busy", target16, database="busy_meta", success=False)
+        restore("busy", target16, database="busy_meta", success=False, expected_error="target connection or guard failed")
         assert psql(env, "busy", "SELECT to_regclass('public.sentinel')").strip() == "sentinel"
+        sql_error = restore("target16", target16, success=False, expected_error="SQL failed after target approval")
+        assert 'role "lab_source_policy_role" does not exist' in sql_error
         for service in ("target16", "target17"):
-            assert psql(env, service, "SELECT to_regclass('public.dag_run') IS NULL").strip() == "t"
-        print("PASS: tamper, wrong host/DB/port/PG major, nonempty target all refused", flush=True)
+            assert psql(env, service, "SELECT to_regclass('public.dag_run') IS NULL AND "
+                        "to_regclass('public.lab_policy_probe') IS NULL").strip() == "t"
+            psql(env, service, "CREATE ROLE lab_source_policy_role")
+        print("PASS: tamper, cross-round copy, target guard and transactional rollback for a missing role", flush=True)
 
         started_at = str(int(time.time()))
+        receipts = {}
         for service, location, major in (("target16", target16, "16"), ("target17", target17, "17")):
-            restore(service, location, major=major)
+            receipt = restore(service, location, major=major, verification=s3_verdict if major == "16" else None)
+            receipts[service] = receipt
             actual_file = base / f"{service}-restored.json"
             actual = evidence(env, service, actual_file)
-            assert actual["dag_run_count"] == 24 and actual["task_instance_count"] == 24
+            assert actual["dag_run_count"] == 24 and actual["task_instance_count"] == 125
             run([sys.executable, TOOL / "compare-evidence.py", origin_file, actual_file,
+                 "--trusted-manifest", trusted, "--restore-receipt", receipt,
                  "--started-at", started_at, "--output", base / f"{service}-verdict.json"], env)
-        print("PASS: PG16 and PG17 restore, 24 DAG runs and 24 task instances each verified", flush=True)
+        print("PASS: PG16 and PG17 restore, 24 DAG runs and 125 task instances each verified", flush=True)
+
+        wrong_trusted = base / "other-trusted.json"
+        shutil.copyfile(second_bundle / "dump-manifest.json", wrong_trusted)
+        for serial, (source, manifest) in enumerate(((second_origin, trusted), (origin_file, wrong_trusted),
+                                                     (second_origin, wrong_trusted))):
+            output = base / f"mixed-{serial}.json"
+            run([sys.executable, TOOL / "compare-evidence.py", source, base / "target16-restored.json",
+                 "--trusted-manifest", manifest, "--restore-receipt", receipts["target16"],
+                 "--started-at", started_at, "--output", output], env, success=False)
+            assert json.loads(output.read_text())["mismatched_fields"]
 
         psql(env, "target16", "UPDATE task_instance SET state='failed' WHERE dag_id='b1_settlement' AND run_id='manual__lab_1'")
         actual_file = base / "altered-history.json"
         evidence(env, "target16", actual_file)
         verdict_file = base / "altered-history-verdict.json"
         run([sys.executable, TOOL / "compare-evidence.py", origin_file, actual_file,
+             "--trusted-manifest", trusted, "--restore-receipt", receipts["target16"],
              "--started-at", started_at, "--output", verdict_file], env, success=False)
         verdict = json.loads(verdict_file.read_text())
         assert verdict["mismatched_fields"] == ["task_instance_sha256"], verdict
@@ -278,8 +394,10 @@ def main():
 
         restored_keys = secrets.token_hex(32), secrets.token_hex(32)
         restored_settings = airflow_env(base, env, target16, "restore_meta", fernet, restored_keys)
-        verify_airflow_api(base, args.airflow_python, restored_settings, password, connection_probe, source_keys)
-        print("PASS: isolated API authentication and run listing, no scheduler; incorrect Fernet key rejected", flush=True)
+        verify_airflow_api(base, args.airflow_python, restored_settings, password, connection_probe,
+                           source_keys, origin_file, base / "target16-verdict.json",
+                           lambda statement: psql(env, "target16", statement))
+        print("PASS: API auth, paginated history, old heartbeat and wrong image, login, run, task and heartbeat checks", flush=True)
 
 
 if __name__ == "__main__":
