@@ -26,19 +26,41 @@ FETCH_TIMEOUT = 2
 ACK_TIMEOUT = 5
 NATS_NAME = re.compile(r"[A-Za-z0-9_-]+")
 QUARANTINE_CODES = {"invalid_control_event", "control_event_conflict", "control_reference_conflict"}
+TAKEOVER_SITE = "jammy-b"
 
 
-def archive_pending_history():
+def takeover_history_enabled():
+    return os.getenv("B1_TAKEOVER_CONTROL_HISTORY_ENABLED", "").strip().lower() == "true"
+
+
+def archive_pending_history(*, takeover=False):
     """Read the bounded batch configured for this task and return per-stream counts."""
+    if takeover and not takeover_history_enabled():
+        raise Blocked("takeover_history_disabled", "Enable B takeover history before running its archive")
+
     url = required_env("B1_CONTROL_HISTORY_NATS_URL")
     dsn = required_env("B1_CONTROL_HISTORY_WRITER_DSN")
     schema = required_env("B1_CONTROL_HISTORY_SCHEMA")
     consumers = json_object(required_env("B1_CONTROL_HISTORY_CONSUMERS"), "invalid_history_consumers")
+    domain = os.environ.get("B1_JETSTREAM_DOMAIN") or None
     if not consumers or any(
         not NATS_NAME.fullmatch(stream) or not isinstance(consumer, str) or not NATS_NAME.fullmatch(consumer)
         for stream, consumer in consumers.items()
     ):
         raise Blocked("invalid_history_consumers", "Configure a JSON object of stream and durable consumer names")
+    if takeover:
+        stream = required_env("B1_TAKEOVER_CONTROL_HISTORY_STREAM")
+        consumer = required_env("B1_TAKEOVER_CONTROL_HISTORY_CONSUMER")
+        takeover_domain = os.environ.get("B1_TAKEOVER_CONTROL_HISTORY_DOMAIN", "").strip()
+        if takeover_domain and not NATS_NAME.fullmatch(takeover_domain):
+            raise Blocked("invalid_takeover_history_domain", "Configure a valid JetStream domain for B takeover")
+        domain = takeover_domain or domain
+        if stream in consumers or not NATS_NAME.fullmatch(stream) or not NATS_NAME.fullmatch(consumer):
+            raise Blocked(
+                "invalid_takeover_history_consumer",
+                "Configure a dedicated B stream and durable consumer outside the regular archive mapping",
+            )
+        consumers = {stream: consumer}
     try:
         parsed = urlsplit(url)
         if parsed.scheme not in {"nats", "tls"} or not parsed.hostname:
@@ -51,9 +73,11 @@ def archive_pending_history():
     if (user is not None or password is not None) and not (user and password):
         raise Blocked("invalid_history_nats_auth", "Configure both JetStream username and password")
 
-    domain = os.environ.get("B1_JETSTREAM_DOMAIN") or None
     with settlement_connection(dsn=dsn) as connection:
-        return asyncio.run(_archive_history(url, domain, consumers, connection, schema, user=user, password=password))
+        return asyncio.run(_archive_history(
+            url, domain, consumers, connection, schema, user=user, password=password,
+            expected_site=TAKEOVER_SITE if takeover else None,
+        ))
 
 
 def _access_error(error):
@@ -63,7 +87,8 @@ def _access_error(error):
     )
 
 
-async def _archive_history(url, domain, consumers, connection, schema, *, user=None, password=None):
+async def _archive_history(url, domain, consumers, connection, schema, *, user=None, password=None,
+                           expected_site=None):
     client = None
     access_rejected = False
 
@@ -99,7 +124,9 @@ async def _archive_history(url, domain, consumers, connection, schema, *, user=N
                         if access_rejected or not client.is_connected:
                             raise
                         break
-                    disposition, commit_ms = await _archive_delivery(connection, schema, stream, message)
+                    disposition, commit_ms = await _archive_delivery(
+                        connection, schema, stream, message, expected_site=expected_site,
+                    )
                     counts[disposition] += 1
                     counts["acknowledged_messages"] += 1
                     counts["redelivered_messages"] += int(message.metadata.num_delivered > 1)
@@ -133,7 +160,7 @@ async def _archive_history(url, domain, consumers, connection, schema, *, user=N
             await client.close()
 
 
-async def _archive_delivery(connection, schema, stream, message):
+async def _archive_delivery(connection, schema, stream, message, *, expected_site=None):
     metadata = message.metadata
     sequence = metadata.sequence.stream
     if metadata.stream != stream or not 1 <= sequence < 2**63:
@@ -145,6 +172,11 @@ async def _archive_delivery(connection, schema, stream, message):
         if len(message.data) > MAX_JSON_BYTES:
             raise Blocked("invalid_control_event", "Control event exceeds its size limit")
         event = json_object(message.data, "invalid_control_event")
+        if expected_site is not None and event.get("site_id") != expected_site:
+            raise Blocked(
+                "unexpected_takeover_history_site",
+                f"Expected control events from {expected_site} on {stream}",
+            )
         inserted = await asyncio.to_thread(archive_control_event, connection, schema, stream, sequence, event)
         disposition = "inserted_events" if inserted else "duplicate_events"
     except Blocked as error:
