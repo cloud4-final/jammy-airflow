@@ -1,0 +1,6 @@
+*.dump
+*.dump.partial
+dump-manifest.json
+airflow-meta-source.json
+airflow-meta-restored.json
+restore-verdict*.json
