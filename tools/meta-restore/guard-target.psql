@@ -29,6 +29,7 @@ SELECT
     AS restore_target_ok \gset
 
 \if :restore_target_ok
+\echo B1_META_RESTORE_TARGET_APPROVED
 \else
 DO $$ BEGIN
     RAISE EXCEPTION 'Restore refused: target does not match the approved empty test database.';

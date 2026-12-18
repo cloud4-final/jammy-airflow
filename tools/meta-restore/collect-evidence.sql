@@ -53,4 +53,11 @@ SELECT jsonb_build_object(
     'ready', (SELECT bool_and(run_id IS NOT NULL AND jsonb_array_length(tasks) > 0) FROM selected_runs),
     'runs', (SELECT jsonb_agg(to_jsonb(selected_runs) ORDER BY dag_id COLLATE "C") FROM selected_runs)
 )
+\if :{?source_snapshot_id}
+    || jsonb_build_object(
+        'snapshot_id', :'source_snapshot_id',
+        'snapshot_started_at', to_char(transaction_timestamp() AT TIME ZONE 'UTC',
+                                       'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    )
+\endif
 FROM run_history CROSS JOIN task_history;

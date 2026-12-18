@@ -1,8 +1,8 @@
 \set ON_ERROR_STOP on
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SELECT pg_export_snapshot() AS snapshot_id \gset
+SELECT pg_export_snapshot() AS source_snapshot_id \gset
 \o airflow-meta-source.json
 \ir collect-evidence.sql
 \o
-\echo :snapshot_id
+\echo :source_snapshot_id
 \echo Run the dump in the other terminal while this transaction stays open. Then ROLLBACK.
