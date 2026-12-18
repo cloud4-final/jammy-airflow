@@ -51,9 +51,10 @@ def archive_pending_history(*, takeover=False):
     if takeover:
         stream = required_env("B1_TAKEOVER_CONTROL_HISTORY_STREAM")
         consumer = required_env("B1_TAKEOVER_CONTROL_HISTORY_CONSUMER")
-        domain = required_env("B1_TAKEOVER_CONTROL_HISTORY_DOMAIN")
-        if not NATS_NAME.fullmatch(domain):
+        takeover_domain = os.environ.get("B1_TAKEOVER_CONTROL_HISTORY_DOMAIN", "").strip()
+        if takeover_domain and not NATS_NAME.fullmatch(takeover_domain):
             raise Blocked("invalid_takeover_history_domain", "Configure a valid JetStream domain for B takeover")
+        domain = takeover_domain or domain
         if stream in consumers or not NATS_NAME.fullmatch(stream) or not NATS_NAME.fullmatch(consumer):
             raise Blocked(
                 "invalid_takeover_history_consumer",
