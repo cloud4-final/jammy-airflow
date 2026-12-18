@@ -4,11 +4,12 @@
 
 ## B 인수 이력의 별도 적재
 
-`b1_takeover_control_history`는 기존 이력 DAG와 별도 실행된다. 최초 생성 시 일시정지 상태다. 승인된 B 제어 스트림이 B1의 현재 JetStream 접속과 도메인에서 조회되는지 확인하고, 해당 스트림에 새 durable pull consumer와 명시적 ACK 권한을 준비한다. 기존 `B1_CONTROL_HISTORY_CONSUMERS`의 A 스트림은 그대로 둔다.
+`b1_takeover_control_history`는 기존 이력 DAG와 별도 실행된다. 최초 생성 시 일시정지 상태다. Site B는 같은 `js-b1` 접속에서 B의 JetStream API 도메인 `jammy-b`로 조회한다. 해당 스트림에 별도 durable pull consumer와 명시적 ACK 권한을 준비한다. 기존 A 적재의 `B1_JETSTREAM_DOMAIN`과 `B1_CONTROL_HISTORY_CONSUMERS`는 그대로 둔다.
 
 | 배포 값 | 용도 |
 | --- | --- |
 | `B1_TAKEOVER_CONTROL_HISTORY_ENABLED` | 기본 비활성. `true`를 명시해야 수동·예약 실행 모두 적재한다. |
+| `B1_TAKEOVER_CONTROL_HISTORY_DOMAIN` | 승인된 B 전용 JetStream API 도메인. B 적재 활성화 시 필수이며 일반 적재의 도메인으로 대체하지 않는다. |
 | `B1_TAKEOVER_CONTROL_HISTORY_STREAM` | 기존 정기 적재 매핑과 분리한 승인된 B 제어 스트림 이름. |
 | `B1_TAKEOVER_CONTROL_HISTORY_CONSUMER` | 지정 스트림에서만 쓰는 승인된 durable pull consumer 이름. |
 | `B1_TAKEOVER_CONTROL_HISTORY_SCHEDULE` | 활성화 후 사용할 별도 cron. 비워 두면 첫 회차를 수동 실행할 수 있다. |
