@@ -13,6 +13,7 @@ from jammy_b1_settlement.settlement import Blocked, Retryable, archive_hour, kw,
 
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_PARQUET_BYTES = 128 * 1024 * 1024
+B_ARCHIVE_PREFIXES = ("jammy-b/raw/", "jammy-meter/jammy-b/raw/")
 
 
 def json_object(raw, code):
@@ -83,6 +84,53 @@ def garage_reader():
     return read
 
 
+def early_b_closure(seal_key, seal, sealed_at, watermark):
+    closure = seal.get("closure")
+    filename = seal_key.rsplit("/", 1)[-1]
+    if (
+        not seal_key.startswith(B_ARCHIVE_PREFIXES)
+        or not re.fullmatch(r"_SEALED-[^/]+\.json", filename)
+        or not isinstance(closure, dict)
+        or closure.get("reason") != "ingest_stopped"
+        or closure.get("stream") != "raw-b"
+    ):
+        raise ValueError("seal predates the end of the chosen hour without a B ingest closure")
+    nonempty(closure["failback_id"])
+    if (
+        any(type(closure[field]) is not int or closure[field] <= 0
+            for field in ("lease_epoch", "stream_last_seq", "first_seq", "final_seq", "rows"))
+        or not closure["first_seq"] <= closure["final_seq"] <= closure["stream_last_seq"]
+        or closure["rows"] != seal["rows"]
+        or not re.fullmatch(r"[a-f0-9]{64}", nonempty(closure["event_ids_sha256"]))
+        or not watermark <= timestamp(closure["ingest_gone_at"]) <= sealed_at
+    ):
+        raise ValueError("B closure time, row count, stream or sequence evidence is inconsistent")
+    files = closure["verified_files"]
+    if not isinstance(files, list):
+        raise ValueError("B closure must list its verified files")
+    verified = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError("B closure file reference must be an object")
+        key = nonempty(entry["key"])
+        if key in verified or type(entry["rows"]) is not int or entry["rows"] <= 0:
+            raise ValueError("B closure has a duplicate or invalid file reference")
+        verified[key] = entry
+    return closure, filename[len("_SEALED-"):-len(".json")], verified
+
+
+def verify_b_file(key, owner, manifest, entry):
+    first, last = manifest["first_seq"], manifest["last_seq"]
+    if (
+        manifest["source"] != "jetstream" or manifest["stream"] != "raw-b"
+        or type(first) is not int or type(last) is not int or not 0 < first <= last
+        or key.rsplit("/", 1)[-1] != f"{owner}-{first}-{last}.parquet"
+        or entry["rows"] != manifest["rows"] or entry["sha256"] != manifest["sha256"]
+    ):
+        raise ValueError("B closure file metadata differs from its manifest")
+    return first, last
+
+
 def sealed_metering(request, read):
     """Verify the seal, object manifests, SHA-256 and Parquet rows before comparison."""
     import pyarrow as pa
@@ -123,6 +171,10 @@ def sealed_metering(request, read):
     by_time = {}
     totals = defaultdict(int)
     late_keys = set()
+    closures = {}
+    closed_file_owner = {}
+    event_ids = defaultdict(list)
+    latest_event = {}
     new_samples = 0
     try:
         for seal_key in request.seal_keys:
@@ -130,11 +182,14 @@ def sealed_metering(request, read):
             seal_hashes[seal_key] = sha256(raw)
             seal = json_object(raw, "invalid_seal")
             seal_end = archive_hour(seal_key) + timedelta(hours=1)
-            if min(timestamp(seal["sealed_at"]), timestamp(seal["watermark"])) < seal_end:
-                raise ValueError("seal predates the end of the chosen hour")
+            sealed_at, watermark = timestamp(seal["sealed_at"]), timestamp(seal["watermark"])
             keys = seal["files"]
             if not isinstance(keys, list) or not keys or type(seal["rows"]) is not int or seal["rows"] < 0:
                 raise ValueError("seal must enumerate files and a nonnegative row count")
+            early = min(sealed_at, watermark) < seal_end
+            ranges = []
+            if early:
+                closure, owner, verified = early_b_closure(seal_key, seal, sealed_at, watermark)
             prefix = seal_key.rsplit("/", 1)[0]
             filenames = set()
             for key in keys:
@@ -147,9 +202,22 @@ def sealed_metering(request, read):
                 filenames.add(name)
                 if key not in manifests:
                     manifests[key] = object_manifest(key)
+                if early:
+                    if key not in verified or key in closed_file_owner:
+                        raise ValueError("B closure is missing a file or shares it with another closure")
+                    ranges.append(verify_b_file(key, owner, manifests[key][0], verified[key]))
+                    closed_file_owner[key] = seal_key
                 totals[seal_key] += manifests[key][0]["rows"]
             if totals[seal_key] != seal["rows"]:
                 raise ValueError("seal row count differs from the sum of the object manifests")
+            if early:
+                if (
+                    len(verified) != len(keys)
+                    or min(first for first, _ in ranges) != closure["first_seq"]
+                    or max(last for _, last in ranges) != closure["final_seq"]
+                ):
+                    raise ValueError("B closure file set or sequence bounds differ")
+                closures[seal_key] = (closure, owner, watermark)
 
         if request.supplement is not None:
             supplement_key, supplement_hash = request.supplement
@@ -187,15 +255,17 @@ def sealed_metering(request, read):
             if digest != manifest["sha256"]:
                 raise Blocked("sha256_mismatch", f"SHA-256 does not match the object manifest: {key}")
             files[key] = {"sha256": digest, "manifest_sha256": manifest_hash, "rows": manifest["rows"]}
+            closed_seal = closed_file_owner.get(key)
+            columns = {**required_columns, "ingest_id": pa.string()} if closed_seal else required_columns
             with parquet.ParquetFile(pa.BufferReader(content)) as table:
                 if table.metadata.num_rows != manifest["rows"] or any(
                     table.schema_arrow.get_field_index(name) < 0
                     or table.schema_arrow.field(name).type != expected_type
-                    for name, expected_type in required_columns.items()
+                    for name, expected_type in columns.items()
                 ):
                     raise ValueError("Parquet row count or column types differ from the contract")
                 first = last = None
-                for batch in table.iter_batches(batch_size=4096, columns=list(required_columns)):
+                for batch in table.iter_batches(batch_size=4096, columns=list(columns)):
                     for row in batch.to_pylist():
                         instant = timestamp(row["event_time"])
                         first = min(first, instant) if first else instant
@@ -205,6 +275,11 @@ def sealed_metering(request, read):
                             or not file_hour <= instant < file_end
                         ):
                             raise ValueError("Parquet contains a row outside its declared version, profile or hour")
+                        if closed_seal:
+                            identifier = nonempty(row["event_id"])
+                            if row["ingest_id"] != closures[closed_seal][1] or "\n" in identifier or "\r" in identifier:
+                                raise ValueError("B closure contains an invalid event ID or ingest owner")
+                            event_ids[closed_seal].append(identifier.encode("utf-8"))
                         if row["routing_key"] == request.asset_id:
                             event_id = nonempty(row["event_id"])
                             sample = (instant, kw(row["primary_value"]))
@@ -216,7 +291,17 @@ def sealed_metering(request, read):
                                 raise ValueError("conflicting metering values at the same timestamp")
                 if first != timestamp(manifest["min_event_time"]) or last != timestamp(manifest["max_event_time"]):
                     raise ValueError("Parquet event times differ from the object manifest")
+                if closed_seal:
+                    latest_event[closed_seal] = max(last, latest_event.get(closed_seal, last))
 
+        for seal_key, (closure, _, watermark) in closures.items():
+            ids = event_ids[seal_key]
+            if (
+                len(ids) != closure["rows"] or len(set(ids)) != len(ids)
+                or latest_event.get(seal_key) != watermark
+                or sha256(b"\n".join(sorted(ids)) + b"\n") != closure["event_ids_sha256"]
+            ):
+                raise ValueError("B closure event IDs or newest event time differ from the Parquet rows")
         if late_keys and not new_samples:
             raise Blocked("supplement_no_new_metering", "Supplement has no new sample for the selected asset")
         return list(by_time.items()), seal_hashes, files
