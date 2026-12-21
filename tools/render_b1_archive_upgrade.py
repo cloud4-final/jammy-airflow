@@ -1,0 +1,144 @@
+"""Generate a Helm overlay for the B1 scheduler's approved B archive hour."""
+
+import argparse
+import json
+import re
+from datetime import datetime
+
+
+AIRFLOW_REPOSITORY = "ghcr.io/cloud4-final/jammy-airflow"
+HELPER_REPOSITORY = "ghcr.io/cloud4-final/jammy-application/archiver-go"
+ARCHIVE_BUCKET = "jammy-hybrid-files-2026"
+REGION = "ap-northeast-2"
+ROLE_NAME = "jammy-airflow-reader-b1"
+CERTIFICATE_VOLUME = "aws-archive-reader"
+
+
+def typed_digest(value):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError("expected a sha256 image digest")
+    return value
+
+
+def archive_prefix(hour):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}", hour):
+        raise ValueError("archive hour must be YYYY-MM-DDTHH in UTC")
+    time = datetime.strptime(hour, "%Y-%m-%dT%H")
+    return time.strftime("jammy-meter/jammy-b/raw/profile=solar/dt=%Y-%m-%d/hour=%H/")
+
+
+def add_named(existing, new_items, field):
+    if not isinstance(existing, list):
+        raise ValueError(f"{field} must be a list")
+    indexed = {}
+    for item in existing:
+        name = item.get("name") if isinstance(item, dict) else None
+        if not name or name in indexed:
+            raise ValueError(f"{field} contains a missing or duplicate name")
+        indexed[name] = item
+    for item in new_items:
+        name = item["name"]
+        if name in indexed and indexed[name] != item:
+            raise ValueError(f"{field} already has a different entry named {name}")
+        indexed.setdefault(name, item)
+    return list(indexed.values())
+
+
+def build_overlay(values, args):
+    if values.get("executor") != "LocalExecutor":
+        raise ValueError("this overlay is for the existing LocalExecutor release")
+    scheduler = values.get("scheduler", {})
+    if not isinstance(scheduler, dict) or scheduler.get("hostNetwork", False):
+        raise ValueError("the AWS helper requires the scheduler's private Pod network")
+    if values.get("hostNetwork", False):
+        raise ValueError("host networking is unsupported for the AWS helper")
+
+    account = re.fullmatch(
+        rf"arn:aws:iam::(\d{{12}}):role/{ROLE_NAME}", args.role_arn
+    )
+    if not account:
+        raise ValueError("use the existing dedicated B1 AWS archive reader role")
+    prefix = f"arn:aws:rolesanywhere:{REGION}:{account.group(1)}:"
+    for kind, arn in (
+        ("trust-anchor", args.trust_anchor_arn),
+        ("profile", args.profile_arn),
+    ):
+        if not re.fullmatch(re.escape(prefix + kind + "/") + "[0-9a-f-]{36}", arn):
+            raise ValueError(f"{kind} must identify the B1 reader account in {REGION}")
+
+    mounts = scheduler.get("extraVolumeMounts", [])
+    if any(mount.get("name") == CERTIFICATE_VOLUME for mount in mounts):
+        raise ValueError("the certificate must not be mounted in the Airflow container")
+
+    aws_env = [
+        {"name": "B1_AWS_ARCHIVE_BUCKET", "value": ARCHIVE_BUCKET},
+        {"name": "B1_AWS_ARCHIVE_PREFIX", "value": archive_prefix(args.archive_hour)},
+    ]
+    volume = {
+        "name": CERTIFICATE_VOLUME,
+        "secret": {"secretName": "jammy-airflow-reader-b1-cert", "defaultMode": 0o444},
+    }
+    helper = {
+        "name": "b1-aws-archive-helper",
+        "restartPolicy": "Always",
+        "image": f"{HELPER_REPOSITORY}@{args.helper_digest}",
+        "command": ["/usr/local/bin/aws_signing_helper"],
+        "args": [
+            "serve", "--certificate", "/cert/tls.crt", "--private-key", "/cert/tls.key",
+            "--trust-anchor-arn", args.trust_anchor_arn, "--profile-arn", args.profile_arn,
+            "--role-arn", args.role_arn, "--port", "9911", "--hop-limit", "1",
+        ],
+        "securityContext": {
+            "runAsNonRoot": True,
+            "runAsUser": 65532,
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "readOnlyRootFilesystem": True,
+        },
+        "resources": {
+            "requests": {"cpu": "10m", "memory": "24Mi"},
+            "limits": {"cpu": "100m", "memory": "96Mi"},
+        },
+        "volumeMounts": [{"name": CERTIFICATE_VOLUME, "mountPath": "/cert", "readOnly": True}],
+    }
+
+    return {
+        "images": {
+            "airflow": {"repository": AIRFLOW_REPOSITORY, "digest": args.airflow_digest},
+        },
+        "scheduler": {
+            "env": add_named(scheduler.get("env", []), aws_env, "scheduler.env"),
+            "extraVolumes": add_named(
+                scheduler.get("extraVolumes", []), [volume], "scheduler.extraVolumes"
+            ),
+            "extraInitContainers": add_named(
+                scheduler.get("extraInitContainers", []),
+                [helper],
+                "scheduler.extraInitContainers",
+            ),
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("current_values", type=argparse.FileType("r", encoding="utf-8"))
+    parser.add_argument("--archive-hour", required=True)
+    parser.add_argument("--airflow-digest", required=True, type=typed_digest)
+    parser.add_argument("--helper-digest", required=True, type=typed_digest)
+    parser.add_argument("--trust-anchor-arn", required=True)
+    parser.add_argument("--profile-arn", required=True)
+    parser.add_argument("--role-arn", required=True)
+    args = parser.parse_args()
+    try:
+        values = json.load(args.current_values)
+        if not isinstance(values, dict):
+            raise ValueError("Helm user values must be a JSON object")
+        overlay = build_overlay(values, args)
+    except (ValueError, TypeError, AttributeError) as error:
+        parser.exit(2, f"{error}\n")
+    print(json.dumps(overlay, indent=2))
+
+
+if __name__ == "__main__":
+    main()
