@@ -13,6 +13,8 @@ from jammy_b1_settlement.settlement import Blocked, Retryable, archive_hour, kw,
 
 MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_PARQUET_BYTES = 128 * 1024 * 1024
+A_ARCHIVE_PREFIXES = ("jammy-a/raw/", "jammy-meter/jammy-a/raw/")
+A_ARCHIVE_STREAMS = {"raw-a1", "raw-a2"}
 B_ARCHIVE_PREFIXES = ("jammy-b/raw/", "jammy-meter/jammy-b/raw/")
 
 
@@ -131,6 +133,44 @@ def verify_b_file(key, owner, manifest, entry):
     return first, last
 
 
+def early_a_owner_closure(seal_key, seal, sealed_at, watermark, seal_end):
+    closure = seal["owner_closure"]
+    filename = seal_key.rsplit("/", 1)[-1]
+    if (
+        not isinstance(closure, dict) or type(closure.get("version")) is not int or closure["version"] != 1
+        or "closure" in seal or not re.fullmatch(r"_SEALED-[^/]+\.json", filename)
+    ):
+        raise ValueError("invalid Site A owner closure")
+    owner = closure["owner"]
+    if not isinstance(owner, str) or not owner or filename != f"_SEALED-{owner}.json":
+        raise ValueError("Site A owner closure differs from the seal name")
+    streams = closure["archived_through_by_stream"]
+    if not isinstance(streams, dict) or not streams or not streams.keys() <= A_ARCHIVE_STREAMS:
+        raise ValueError("Site A owner closure has no valid stream progress")
+    lateness, grace = closure["lateness_ms"], closure["grace_ms"]
+    if type(lateness) is not int or type(grace) is not int or lateness < 0 or grace <= 0:
+        raise ValueError("invalid Site A owner closure lateness or grace")
+    delay = timedelta(milliseconds=lateness + grace)
+    progress = [timestamp(value) for value in streams.values()]
+    reached = min(progress)
+    if (
+        max(progress) > sealed_at or reached <= seal_end + delay
+        or max(watermark, timestamp(closure["receive_grace_floor"])) >= reached - delay
+    ):
+        raise ValueError("Site A owner closure did not advance beyond the hour and grace")
+    return owner, streams
+
+
+def verify_a_owner_file(key, owner, manifest, streams):
+    first, last = manifest["first_seq"], manifest["last_seq"]
+    if (
+        manifest["source"] != "jetstream" or manifest["stream"] not in streams
+        or type(first) is not int or type(last) is not int or not 0 < first <= last
+        or key.rsplit("/", 1)[-1] != f"{owner}-{first}-{last}.parquet"
+    ):
+        raise ValueError("Site A owner closure file differs from the stream or ingest owner")
+
+
 def sealed_metering(request, read):
     """Verify the seal, object manifests, SHA-256 and Parquet rows before comparison."""
     import pyarrow as pa
@@ -173,6 +213,10 @@ def sealed_metering(request, read):
     late_keys = set()
     closures = {}
     closed_file_owner = {}
+    a_owner_seals = {}
+    a_owner_files = {}
+    normal_a_folders = set()
+    all_archive_events = {}
     event_ids = defaultdict(list)
     latest_event = {}
     new_samples = 0
@@ -188,9 +232,16 @@ def sealed_metering(request, read):
                 raise ValueError("seal must enumerate files and a nonnegative row count")
             early = min(sealed_at, watermark) < seal_end
             ranges = []
-            if early:
-                closure, owner, verified = early_b_closure(seal_key, seal, sealed_at, watermark)
             prefix = seal_key.rsplit("/", 1)[0]
+            site_a = seal_key.startswith(A_ARCHIVE_PREFIXES)
+            a_owner = early and site_a and "owner_closure" in seal
+            if a_owner:
+                owner, streams = early_a_owner_closure(seal_key, seal, sealed_at, watermark, seal_end)
+                a_owner_seals[seal_key] = (owner, watermark)
+            elif early:
+                closure, owner, verified = early_b_closure(seal_key, seal, sealed_at, watermark)
+            elif site_a:
+                normal_a_folders.add(prefix)
             filenames = set()
             for key in keys:
                 folder, separator, name = nonempty(key).rpartition("/")
@@ -202,7 +253,12 @@ def sealed_metering(request, read):
                 filenames.add(name)
                 if key not in manifests:
                     manifests[key] = object_manifest(key)
-                if early:
+                if a_owner:
+                    if key in a_owner_files:
+                        raise ValueError("Site A owner closure shares a file with another owner closure")
+                    verify_a_owner_file(key, owner, manifests[key][0], streams)
+                    a_owner_files[key] = seal_key
+                elif early:
                     if key not in verified or key in closed_file_owner:
                         raise ValueError("B closure is missing a file or shares it with another closure")
                     ranges.append(verify_b_file(key, owner, manifests[key][0], verified[key]))
@@ -210,7 +266,7 @@ def sealed_metering(request, read):
                 totals[seal_key] += manifests[key][0]["rows"]
             if totals[seal_key] != seal["rows"]:
                 raise ValueError("seal row count differs from the sum of the object manifests")
-            if early:
+            if early and not a_owner:
                 if (
                     len(verified) != len(keys)
                     or min(first for first, _ in ranges) != closure["first_seq"]
@@ -219,6 +275,10 @@ def sealed_metering(request, read):
                     raise ValueError("B closure file set or sequence bounds differ")
                 closures[seal_key] = (closure, owner, watermark)
 
+        if any(key.rsplit("/", 1)[0] not in normal_a_folders for key in a_owner_seals):
+            raise ValueError("Site A owner closure requires a normal seal in the same hour and archive")
+
+        a_owner_hours = {archive_hour(key) for key in a_owner_seals}
         if request.supplement is not None:
             supplement_key, supplement_hash = request.supplement
             raw = read_limited(supplement_key, MAX_JSON_BYTES)
@@ -256,7 +316,13 @@ def sealed_metering(request, read):
                 raise Blocked("sha256_mismatch", f"SHA-256 does not match the object manifest: {key}")
             files[key] = {"sha256": digest, "manifest_sha256": manifest_hash, "rows": manifest["rows"]}
             closed_seal = closed_file_owner.get(key)
-            columns = {**required_columns, "ingest_id": pa.string()} if closed_seal else required_columns
+            a_owner_seal = a_owner_files.get(key)
+            columns = dict(required_columns)
+            if closed_seal or a_owner_seal:
+                columns["ingest_id"] = pa.string()
+            verify_body = file_hour in a_owner_hours
+            if verify_body:
+                columns["payload"] = pa.binary()
             with parquet.ParquetFile(pa.BufferReader(content)) as table:
                 if table.metadata.num_rows != manifest["rows"] or any(
                     table.schema_arrow.get_field_index(name) < 0
@@ -275,6 +341,13 @@ def sealed_metering(request, read):
                             or not file_hour <= instant < file_end
                         ):
                             raise ValueError("Parquet contains a row outside its declared version, profile or hour")
+                        if a_owner_seal and row["ingest_id"] != a_owner_seals[a_owner_seal][0]:
+                            raise ValueError("Site A owner closure contains a different ingest owner")
+                        if verify_body:
+                            identifier = nonempty(row["event_id"])
+                            sample_body = (row["routing_key"], instant, kw(row["primary_value"]), sha256(row["payload"]))
+                            if all_archive_events.setdefault(identifier, sample_body) != sample_body:
+                                raise ValueError("conflicting body for the same metering event")
                         if closed_seal:
                             identifier = nonempty(row["event_id"])
                             if row["ingest_id"] != closures[closed_seal][1] or "\n" in identifier or "\r" in identifier:
@@ -291,8 +364,13 @@ def sealed_metering(request, read):
                                 raise ValueError("conflicting metering values at the same timestamp")
                 if first != timestamp(manifest["min_event_time"]) or last != timestamp(manifest["max_event_time"]):
                     raise ValueError("Parquet event times differ from the object manifest")
-                if closed_seal:
-                    latest_event[closed_seal] = max(last, latest_event.get(closed_seal, last))
+                evidence_seal = closed_seal or a_owner_seal
+                if evidence_seal:
+                    latest_event[evidence_seal] = max(last, latest_event.get(evidence_seal, last))
+
+        for seal_key, (_, watermark) in a_owner_seals.items():
+            if latest_event.get(seal_key) != watermark:
+                raise ValueError("Site A owner closure watermark differs from its newest event")
 
         for seal_key, (closure, _, watermark) in closures.items():
             ids = event_ids[seal_key]
