@@ -28,6 +28,6 @@ helm upgrade airflow-b1 apache-airflow/airflow --version 1.22.0 \
 ## 통과·원복 기준
 
 - 미리보기에서 Airflow 이미지, scheduler의 B 읽기 설정과 helper만 의도대로 바뀌고, PostgreSQL·Garage Secret·기존 설정이 같아야 합니다. 인증서 볼륨은 helper에서만 읽기 전용으로 마운트합니다.
-- 합의한 시간에 같은 명령으로 `--dry-run=server --hide-secret`을 빼고 `--atomic --wait --timeout 10m`을 사용합니다. Airflow scheduler, API server, DAG processor의 Ready와 이미지 digest를 확인합니다.
+- 합의한 시간에 같은 명령으로 `--dry-run=server --hide-secret`을 빼고 `--wait --timeout 10m`을 사용합니다. 자동 원복 옵션은 Helm 3에서 `--atomic`, Helm 4에서 `--rollback-on-failure`입니다. Airflow scheduler, API server, DAG processor의 Ready와 이미지 digest를 확인합니다.
 - 먼저 기존 A Garage 계량과 허용된 B 봉인의 행 수·해시를 확인합니다. 유효 시작과 끝이 허용된 UTC 한 시간 안에 있는 시험 지시에 대해 정산을 실행합니다. 최초 결과 1행·동일 입력 재실행 추가 0행을 확인합니다.
 - 이미지·마이그레이션·기존 Garage 또는 정산에서 회귀가 나오면 `helm rollback airflow-b1 <기록한 revision> -n airflow-test --wait --timeout 10m`으로 되돌립니다. 같은 Airflow 버전에서도 migration 상태와 원복 후 DAG import 결과를 대조합니다.
