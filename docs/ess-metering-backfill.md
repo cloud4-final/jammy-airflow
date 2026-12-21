@@ -16,3 +16,15 @@ python3 tools/backfill-ess-metering.py household_data_60min_singleindex.csv ess-
 ```
 
 The public source has no state-of-charge information for this meter. Use these outputs for analysis and reproducibility only. Before registering a team meter, verify its export columns, units, timestamps, cadence and input permissions using a sample of its actual data.
+
+## 계통급 OPALCO 전력·SoC
+
+[PNNL/EPRI 공개 OPALCO.feather](https://zenodo.org/records/22947521)를 내려받아 같은 버전을 지정합니다. Crawford·Thompson의 데이터는 CC BY 4.0입니다.
+
+```sh
+python tools/backfill-opalco-ess.py OPALCO.feather opalco-analysis.parquet > opalco-manifest.json
+```
+
+Python 3.11 이상과 PyArrow가 필요합니다. PCS AC 전력 `PAC.Power`와 배터리 DC SoC `PDC.SOC`를 원본의 경과 분으로 연결합니다. 한쪽 관측이 빠졌거나 출처의 품질 표시가 있으면 제외하고 영수증에 횟수를 남깁니다. 원본 기준 방전은 양수, 충전은 음수입니다.
+
+전력 단위는 출처가 공개한 C-rate이고 SoC는 0~1입니다. 원본은 절대 UTC와 정격을 공개하지 않으므로 kW·kWh로 환산하거나 실제 팀 계량과 시간 조인을 하지 않습니다. B1 운영 정산은 이 분석 파일을 읽지 않습니다.
