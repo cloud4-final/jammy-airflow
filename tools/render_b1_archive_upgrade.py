@@ -12,6 +12,7 @@ ARCHIVE_BUCKET = "jammy-hybrid-files-2026"
 REGION = "ap-northeast-2"
 ROLE_NAME = "jammy-airflow-reader-b1"
 CERTIFICATE_VOLUME = "aws-archive-reader"
+ARCHIVE_PREFIX_ENV = "B1_AWS_ARCHIVE_PREFIX"
 
 
 def typed_digest(value):
@@ -44,6 +45,19 @@ def add_named(existing, new_items, field):
     return list(indexed.values())
 
 
+def archive_env(existing, expected_hour, target_hour):
+    target = {"name": ARCHIVE_PREFIX_ENV, "value": archive_prefix(target_hour)}
+    required = [{"name": "B1_AWS_ARCHIVE_BUCKET", "value": ARCHIVE_BUCKET}]
+    if expected_hour is None:
+        return add_named(existing, [*required, target], "scheduler.env")
+
+    expected = {"name": ARCHIVE_PREFIX_ENV, "value": archive_prefix(expected_hour)}
+    entries = add_named(existing, required, "scheduler.env")
+    if expected not in entries:
+        raise ValueError("deployed B archive hour does not match --expected-archive-hour")
+    return [target if item == expected else item for item in entries]
+
+
 def build_overlay(values, args):
     if values.get("executor") != "LocalExecutor":
         raise ValueError("this overlay is for the existing LocalExecutor release")
@@ -70,10 +84,6 @@ def build_overlay(values, args):
     if any(mount.get("name") == CERTIFICATE_VOLUME for mount in mounts):
         raise ValueError("the certificate must not be mounted in the Airflow container")
 
-    aws_env = [
-        {"name": "B1_AWS_ARCHIVE_BUCKET", "value": ARCHIVE_BUCKET},
-        {"name": "B1_AWS_ARCHIVE_PREFIX", "value": archive_prefix(args.archive_hour)},
-    ]
     volume = {
         "name": CERTIFICATE_VOLUME,
         "secret": {"secretName": "jammy-airflow-reader-b1-cert", "defaultMode": 0o444},
@@ -107,7 +117,9 @@ def build_overlay(values, args):
             "airflow": {"repository": AIRFLOW_REPOSITORY, "digest": args.airflow_digest},
         },
         "scheduler": {
-            "env": add_named(scheduler.get("env", []), aws_env, "scheduler.env"),
+            "env": archive_env(
+                scheduler.get("env", []), args.expected_archive_hour, args.archive_hour
+            ),
             "extraVolumes": add_named(
                 scheduler.get("extraVolumes", []), [volume], "scheduler.extraVolumes"
             ),
@@ -124,6 +136,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current_values", type=argparse.FileType("r", encoding="utf-8"))
     parser.add_argument("--archive-hour", required=True)
+    parser.add_argument(
+        "--expected-archive-hour",
+        help="existing approved UTC hour to replace; required when moving an installed scope",
+    )
     parser.add_argument("--airflow-digest", required=True, type=typed_digest)
     parser.add_argument("--helper-digest", required=True, type=typed_digest)
     parser.add_argument("--trust-anchor-arn", required=True)

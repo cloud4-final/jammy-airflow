@@ -8,6 +8,7 @@ class B1ArchiveRolloutTest(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(
             archive_hour="2026-12-19T03",
+            expected_archive_hour=None,
             airflow_digest="sha256:" + "a" * 64,
             helper_digest="sha256:" + "b" * 64,
             role_arn="arn:aws:iam::000000000000:role/jammy-airflow-reader-b1",
@@ -44,6 +45,37 @@ class B1ArchiveRolloutTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "different entry"):
             build_overlay(existing, self.args)
+
+    def test_rotating_installed_hour_replaces_only_the_verified_scope(self):
+        previous = {
+            "executor": "LocalExecutor",
+            **build_overlay(
+                {
+                    "executor": "LocalExecutor",
+                    "scheduler": {"env": [{"name": "B1_GARAGE_REGION", "value": "garage"}]},
+                },
+                self.args,
+            ),
+        }
+        self.args.expected_archive_hour = "2026-12-19T03"
+        self.args.archive_hour = "2026-12-20T04"
+        updated = build_overlay(previous, self.args)
+        self.assertEqual(updated["images"], previous["images"])
+        self.assertEqual(updated["scheduler"]["extraVolumes"], previous["scheduler"]["extraVolumes"])
+        self.assertEqual(updated["scheduler"]["extraInitContainers"], previous["scheduler"]["extraInitContainers"])
+        self.assertEqual(updated["scheduler"]["env"][:-1], previous["scheduler"]["env"][:-1])
+        self.assertEqual(
+            updated["scheduler"]["env"][-1],
+            {
+                "name": "B1_AWS_ARCHIVE_PREFIX",
+                "value": "jammy-meter/jammy-b/raw/profile=solar/dt=2026-12-20/hour=04/",
+            },
+        )
+        self.assertTrue(previous["scheduler"]["env"][-1]["value"].endswith("hour=03/"))
+        with self.assertRaisesRegex(ValueError, "does not match --expected-archive-hour"):
+            build_overlay({"executor": "LocalExecutor", **updated}, self.args)
+        with self.assertRaisesRegex(ValueError, "does not match --expected-archive-hour"):
+            build_overlay({"executor": "LocalExecutor"}, self.args)
 
     def test_invalid_hour_or_host_network_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "private Pod network"):
