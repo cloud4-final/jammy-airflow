@@ -1,4 +1,4 @@
-"""Generate a Helm overlay for the B1 scheduler's approved B archive hour."""
+"""Generate a Helm overlay for the B1 scheduler's approved B archive hours."""
 
 import argparse
 import json
@@ -22,10 +22,14 @@ def typed_digest(value):
 
 
 def archive_prefix(hour):
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}", hour):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}", hour):
         raise ValueError("archive hour must be YYYY-MM-DDTHH in UTC")
-    time = datetime.strptime(hour, "%Y-%m-%dT%H")
-    return time.strftime("jammy-meter/jammy-b/raw/profile=solar/dt=%Y-%m-%d/hour=%H/")
+    datetime.strptime(hour, "%Y-%m-%dT%H")
+    return f"jammy-meter/jammy-b/raw/profile=solar/dt={hour[:10]}/hour={hour[11:]}/"
+
+
+def archive_scope(hours):
+    return ",".join(sorted({archive_prefix(hour) for hour in hours}))
 
 
 def add_named(existing, new_items, field):
@@ -45,16 +49,16 @@ def add_named(existing, new_items, field):
     return list(indexed.values())
 
 
-def archive_env(existing, expected_hour, target_hour):
-    target = {"name": ARCHIVE_PREFIX_ENV, "value": archive_prefix(target_hour)}
+def archive_env(existing, expected_hours, target_hours):
+    target = {"name": ARCHIVE_PREFIX_ENV, "value": archive_scope(target_hours)}
     required = [{"name": "B1_AWS_ARCHIVE_BUCKET", "value": ARCHIVE_BUCKET}]
-    if expected_hour is None:
+    if expected_hours is None:
         return add_named(existing, [*required, target], "scheduler.env")
 
-    expected = {"name": ARCHIVE_PREFIX_ENV, "value": archive_prefix(expected_hour)}
+    expected = {"name": ARCHIVE_PREFIX_ENV, "value": archive_scope(expected_hours)}
     entries = add_named(existing, required, "scheduler.env")
     if expected not in entries:
-        raise ValueError("deployed B archive hour does not match --expected-archive-hour")
+        raise ValueError("deployed B archive hours do not match --expected-archive-hour")
     return [target if item == expected else item for item in entries]
 
 
@@ -135,10 +139,10 @@ def build_overlay(values, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current_values", type=argparse.FileType("r", encoding="utf-8"))
-    parser.add_argument("--archive-hour", required=True)
+    parser.add_argument("--archive-hour", required=True, action="append", help="approved UTC hour; repeat to set several")
     parser.add_argument(
-        "--expected-archive-hour",
-        help="existing approved UTC hour to replace; required when moving an installed scope",
+        "--expected-archive-hour", action="append",
+        help="existing approved UTC hour to replace; repeat for every currently installed hour",
     )
     parser.add_argument("--airflow-digest", required=True, type=typed_digest)
     parser.add_argument("--helper-digest", required=True, type=typed_digest)

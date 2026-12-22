@@ -1,12 +1,12 @@
 # B1 정산에서 AWS B 마감본 읽기
 
-B 복귀 때 닫는 계량의 AWS 객체는 `jammy-meter/jammy-b/raw/profile=solar/dt=YYYY-MM-DD/hour=HH/`에 있다. 배포 설정으로 허용한 UTC 한 시간의 봉인, manifest, Parquet을 읽는다. 기존 A 및 보충 계량은 해당 Garage 경로로 계속 읽는다. 같은 실행에서 두 저장소가 필요하면 객체별로 라우팅한다.
+B 복귀 때 닫는 계량의 AWS 객체는 `jammy-meter/jammy-b/raw/profile=solar/dt=YYYY-MM-DD/hour=HH/`에 있다. 배포 설정으로 허용한 각 UTC 시간의 봉인, manifest, Parquet을 읽는다. 기존 A 및 보충 계량은 해당 Garage 경로로 계속 읽는다. 같은 실행에서 두 저장소가 필요하면 객체별로 라우팅한다.
 
 ## 적용 전 확인
 
 - 기존 `b1_settlement` 태스크 실행 Pod에 `B1_AWS_ARCHIVE_BUCKET`과 `B1_AWS_ARCHIVE_PREFIX`를 설정한다. 현재의 LocalExecutor 구성에서는 scheduler 값에 배치한다.
 - 태스크와 같은 Pod에 B1 전용 AWS IAM Roles Anywhere helper를 붙여 `serve --port 9911 --hop-limit 1`로 실행한다. 사이드카에만 기존 B1 전용 인증서를 읽기 전용으로 마운트한다. Pod에 host networking을 사용하지 않으며, `127.0.0.1`은 프록시에서 제외한다.
-- 기존 B1 전용 역할에는 설정한 한 시간 경로의 `s3:GetObject`만 부여한다. 리전은 `ap-northeast-2`다. AWS 클라이언트가 helper에서 가져오는 단기 인증과 Garage 인증·CA를 독립적으로 쓰는지 확인한다.
+- 기존 B1 전용 역할은 같은 시간 경로 목록에 대해 `s3:GetObject`와 접두어로 제한된 `s3:ListBucket`을 허용한다. 리전은 `ap-northeast-2`다. AWS 클라이언트가 helper에서 가져오는 단기 인증과 Garage 인증·CA를 독립적으로 쓰는지 확인한다. [배포 설정과 원복](b1-archive-rollout.md)
 - Helm values를 합칠 때 기존 scheduler 환경변수·volume·container 항목이 유지되는지 렌더로 확인한다. 인증서의 PEM 값이나 AWS 세션 자격 증명을 values·로그에 넣지 않는다.
 
 ## 첫 실행과 원복

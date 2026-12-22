@@ -1,4 +1,4 @@
-"""Route the approved B archive hour to S3 and keep existing Garage reads."""
+"""Route approved B archive hours to S3 and keep existing Garage reads."""
 
 import os
 
@@ -53,21 +53,24 @@ def aws_archive_reader():
         NoCredentialsError, SSLError,
     )
 
-    scope = required_env("B1_AWS_ARCHIVE_PREFIX")
+    scopes = frozenset(required_env("B1_AWS_ARCHIVE_PREFIX").split(","))
     bucket = required_env("B1_AWS_ARCHIVE_BUCKET")
     try:
-        if not scope.startswith(B_AWS_ROOT) or scope.removeprefix(B_AWS_ROOT).count("/") != 3:
-            raise ValueError("expected one B archive hour")
-        archive_hour(scope + "_SEALED-scope.json")
+        for scope in scopes:
+            if not scope.startswith(B_AWS_ROOT + "profile=solar/"):
+                raise ValueError("expected a B solar archive hour")
+            if scope.removeprefix(B_AWS_ROOT).count("/") != 3 or not scope.endswith("/"):
+                raise ValueError("expected a B solar archive hour")
+            archive_hour(scope + "_SEALED-scope.json")
     except ValueError:
-        raise Blocked("aws_archive_scope", "Configure exactly one B AWS archive hour") from None
+        raise Blocked("aws_archive_scope", "Configure exact B AWS archive hours") from None
     client = None
 
     def read(key, limit):
         nonlocal client
-        name = key.removeprefix(scope)
-        if name == key or name in ("", ".", "..") or "/" in name:
-            raise Blocked("aws_archive_scope", "B archive object is outside the configured S3 hour")
+        parent, _, name = key.rpartition("/")
+        if parent + "/" not in scopes or name in ("", ".", ".."):
+            raise Blocked("aws_archive_scope", "B archive object is outside the configured S3 hours")
         try:
             if client is None:
                 client = aws_s3_client()
