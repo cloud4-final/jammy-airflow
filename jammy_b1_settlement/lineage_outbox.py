@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import NAMESPACE_URL, uuid5
@@ -80,25 +81,42 @@ def enqueue(path, result):
 
 PRODUCER = "https://github.com/cloud4-final/jammy-airflow"
 VERSION_SCHEMA = "https://openlineage.io/spec/facets/1-0-0/DatasetVersionDatasetFacet.json"
+DELIVERY_SECONDS = 20
+REQUEST_SECONDS = 5
+MAX_EVENTS_PER_RUN = 20
+ITEM_REJECTION_CODES = {400, 404, 409, 422}
 
 
 def flush(path, send):
-    # One transactional writer checks and acknowledges a row at a time across workers.
-    sent = 0
+    """Deliver a bounded batch as the single scheduled writer."""
+    deadline = time.monotonic() + DELIVERY_SECONDS
+    sent, rejected = 0, 0
     with closing(connect(path)) as db:
-        for _ in range(20):
+        # Keep the transaction out of catalog I/O so settlements can enqueue meanwhile.
+        rows = db.execute(
+            "SELECT id, payload FROM outbox WHERE sent=0 ORDER BY queued_at,id LIMIT ?",
+            (MAX_EVENTS_PER_RUN,),
+        ).fetchall()
+        for identifier, payload in rows:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                reply = send(json.loads(payload), timeout=min(REQUEST_SECONDS, remaining))
+            except HTTPError as error:
+                if error.code not in ITEM_REJECTION_CODES:
+                    raise
+                rejected += 1
+                continue
+            if (reply.get("status") != "success" or reply.get("unresolvedDatasets") != []
+                    or reply.get("unresolvedJobs") != []):
+                rejected += 1
+                continue
             with db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT id, payload FROM outbox WHERE sent=0 ORDER BY queued_at,id LIMIT 1").fetchone()
-                if row is None:
-                    break
-                identifier, encoded = row
-                reply = send(json.loads(encoded))
-                if (reply.get("status") != "success" or reply.get("unresolvedDatasets") != []
-                        or reply.get("unresolvedJobs") != []):
-                    raise ValueError("OpenMetadata has unresolved lineage entities")
                 db.execute("UPDATE outbox SET sent=1 WHERE id=?", (identifier,))
-                sent += 1
+            sent += 1
+    if rejected:
+        raise ValueError(f"OpenMetadata has {rejected} unresolved or rejected lineage events")
     return sent
 
 
@@ -113,7 +131,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def send_to_catalog(event):
+def send_to_catalog(event, *, timeout):
     base = os.environ["B1_LINEAGE_CATALOG_URL"]
     url = urlsplit(base)
     if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
@@ -122,5 +140,5 @@ def send_to_catalog(event):
     request = Request(base.rstrip("/") + "/openlineage/lineage", data=json.dumps(event).encode(),
                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
                       method="POST")
-    with build_opener(NoRedirect).open(request, timeout=5) as response:
+    with build_opener(NoRedirect).open(request, timeout=timeout) as response:
         return json.loads(response.read(1048576))
