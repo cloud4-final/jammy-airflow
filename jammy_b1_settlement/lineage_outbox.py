@@ -1,0 +1,126 @@
+"""Store OpenLineage settlement events on a durable volume before delivery."""
+
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import NAMESPACE_URL, uuid5
+
+
+SCHEMA = """CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    queued_at INTEGER NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0
+)"""
+
+
+def enabled_path():
+    value = os.environ.get("B1_LINEAGE_OUTBOX")
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or not path.parent.is_dir():
+        raise ValueError("B1_LINEAGE_OUTBOX must name a database in the mounted persistent directory")
+    return path
+
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=3)
+    db.execute(SCHEMA)
+    return db
+
+
+def enqueue(path, result):
+    destinations = {
+        "garage": os.environ["B1_LINEAGE_GARAGE_NAMESPACE"],
+        "aws": os.environ["B1_LINEAGE_AWS_NAMESPACE"],
+        "database": os.environ["B1_LINEAGE_POSTGRES_NAMESPACE"],
+        "output": os.environ["B1_LINEAGE_OUTPUT_NAME"],
+    }
+    details = result["details"]["inputs"]
+    files = details["seal_sha256"] | details["parquet_sha256"]
+    if details.get("supplement"):
+        supplement = details["supplement"]
+        files[supplement["key"]] = supplement["sha256"]
+    inputs = []
+    for key, checksum in sorted(files.items()):
+        name = key.removeprefix("jammy-meter/")
+        if name.startswith(("jammy-b/", "jammy-a/")):
+            namespace = destinations["aws" if name.startswith("jammy-b/") else "garage"]
+        else:
+            raise ValueError("archive source outside the configured lineage namespaces")
+        inputs.append({"namespace": namespace, "name": name,
+                       "facets": {"version": {"_producer": PRODUCER,
+                                              "_schemaURL": VERSION_SCHEMA,
+                                              "datasetVersion": checksum}}})
+    if not inputs:
+        raise ValueError("no verified input objects for settlement lineage")
+
+    identifier = str(uuid5(NAMESPACE_URL, "jammy:b1_settlement:" + result["input_id"]))
+    event = {
+        "eventType": "COMPLETE",
+        "eventTime": datetime.now(timezone.utc).isoformat(),
+        "run": {"runId": identifier},
+        "job": {"namespace": "jammy-airflow", "name": "b1_settlement"},
+        "inputs": inputs,
+        "outputs": [{"namespace": destinations["database"], "name": destinations["output"]}],
+        "producer": PRODUCER,
+        "schemaURL": "https://openlineage.io/spec/2-0-2/OpenLineage.json#/definitions/RunEvent",
+    }
+    with closing(connect(path)) as db, db:
+        return db.execute("INSERT OR IGNORE INTO outbox (id, payload, queued_at) VALUES (?, ?, ?)",
+                          (identifier, json.dumps(event, sort_keys=True), int(time.time()))).rowcount
+
+
+PRODUCER = "https://github.com/cloud4-final/jammy-airflow"
+VERSION_SCHEMA = "https://openlineage.io/spec/facets/1-0-0/DatasetVersionDatasetFacet.json"
+
+
+def flush(path, send):
+    # One transactional writer checks and acknowledges a row at a time across workers.
+    sent = 0
+    with closing(connect(path)) as db:
+        for _ in range(20):
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT id, payload FROM outbox WHERE sent=0 ORDER BY queued_at,id LIMIT 1").fetchone()
+                if row is None:
+                    break
+                identifier, encoded = row
+                reply = send(json.loads(encoded))
+                if (reply.get("status") != "success" or reply.get("unresolvedDatasets") != []
+                        or reply.get("unresolvedJobs") != []):
+                    raise ValueError("OpenMetadata has unresolved lineage entities")
+                db.execute("UPDATE outbox SET sent=1 WHERE id=?", (identifier,))
+                sent += 1
+    return sent
+
+
+def pending(path):
+    with closing(connect(path)) as db:
+        count, earliest = db.execute("SELECT count(*), min(queued_at) FROM outbox WHERE sent=0").fetchone()
+        return count, max(0, int(time.time()) - earliest) if earliest is not None else 0
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def send_to_catalog(event):
+    base = os.environ["B1_LINEAGE_CATALOG_URL"]
+    url = urlsplit(base)
+    if url.scheme != "https" or not url.hostname or url.username or url.password or url.query or url.fragment:
+        raise ValueError("B1_LINEAGE_CATALOG_URL must be an HTTPS catalog API base URL")
+    token = os.environ["B1_LINEAGE_CATALOG_TOKEN"]
+    request = Request(base.rstrip("/") + "/openlineage/lineage", data=json.dumps(event).encode(),
+                      headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                      method="POST")
+    with build_opener(NoRedirect).open(request, timeout=5) as response:
+        return json.loads(response.read(1048576))
