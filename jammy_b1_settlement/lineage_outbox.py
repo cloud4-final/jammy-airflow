@@ -17,7 +17,8 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
     queued_at INTEGER NOT NULL,
-    sent INTEGER NOT NULL DEFAULT 0
+    sent INTEGER NOT NULL DEFAULT 0,
+    tried_at REAL NOT NULL DEFAULT 0
 )"""
 
 
@@ -31,9 +32,23 @@ def enabled_path():
     return path
 
 
+def _has_tried_at(db):
+    return "tried_at" in {row[1] for row in db.execute("PRAGMA table_info(outbox)")}
+
+
 def connect(path):
     db = sqlite3.connect(path, timeout=3)
     db.execute(SCHEMA)
+    if not _has_tried_at(db):
+        try:
+            # Take the write lock before re-checking: another process may be migrating too.
+            db.execute("BEGIN IMMEDIATE")
+            with db:
+                if not _has_tried_at(db):
+                    db.execute("ALTER TABLE outbox ADD COLUMN tried_at REAL NOT NULL DEFAULT 0")
+        except BaseException:
+            db.close()
+            raise
     return db
 
 
@@ -94,13 +109,15 @@ def flush(path, send):
     with closing(connect(path)) as db:
         # Keep the transaction out of catalog I/O so settlements can enqueue meanwhile.
         rows = db.execute(
-            "SELECT id, payload FROM outbox WHERE sent=0 ORDER BY queued_at,id LIMIT ?",
+            "SELECT id, payload FROM outbox WHERE sent=0 ORDER BY tried_at,queued_at,id LIMIT ?",
             (MAX_EVENTS_PER_RUN,),
         ).fetchall()
         for identifier, payload in rows:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            with db:
+                db.execute("UPDATE outbox SET tried_at=? WHERE id=?", (time.time(), identifier))
             try:
                 reply = send(json.loads(payload), timeout=min(REQUEST_SECONDS, remaining))
             except HTTPError as error:
