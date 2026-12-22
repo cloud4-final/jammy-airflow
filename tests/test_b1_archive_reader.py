@@ -43,8 +43,26 @@ class SettlementArchiveReaderTests(unittest.TestCase):
 
     @patch.dict(os.environ, {**CONFIG, "B1_AWS_ARCHIVE_PREFIX": "jammy-meter/jammy-b/raw/"}, clear=True)
     def test_rejects_broad_configuration(self):
-        with self.assertRaisesRegex(Blocked, "exactly one"):
+        with self.assertRaisesRegex(Blocked, "exact B AWS archive hours"):
             aws_archive_reader()
+
+    @patch.dict(os.environ, CONFIG, clear=True)
+    @patch("jammy_b1_settlement.archive_reader.aws_s3_client")
+    def test_reads_two_approved_hours_and_refuses_the_next_hour(self, client):
+        second = PREFIX.replace("hour=03", "hour=04")
+        os.environ["B1_AWS_ARCHIVE_PREFIX"] = f"{PREFIX},{second}"
+        get_object = client.return_value.get_object
+        get_object.side_effect = lambda **_: {"ContentLength": 3, "Body": BytesIO(b"abc")}
+        read = aws_archive_reader()
+        for prefix in (PREFIX, second):
+            for key in ("_SEALED-ingest-b.json", "ingest-b-1-2.manifest.json", "ingest-b-1-2.parquet"):
+                self.assertEqual(read(prefix + key, 10), b"abc")
+                get_object.assert_called_with(Bucket=CONFIG["B1_AWS_ARCHIVE_BUCKET"], Key=prefix + key)
+        for key in (KEY.replace("hour=03", "hour=05"), second + "nested/file"):
+            with self.assertRaisesRegex(Blocked, "outside the configured"):
+                read(key, 10)
+        self.assertEqual(get_object.call_count, 6)
+        client.assert_called_once()
 
     @patch.dict(os.environ, {}, clear=True)
     def test_requires_deployment_configuration_for_aws(self):
