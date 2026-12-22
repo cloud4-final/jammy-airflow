@@ -1,0 +1,13 @@
+# Install in jammy-observability when the persistent outbox is enabled.
+groups:
+  - name: b1_lineage
+    rules:
+      - alert: B1LineageOutboxDelayed
+        expr: |
+          max by (site) (airflow_b1_lineage_outbox_oldest_seconds{site="jammy-b"}) > 1800
+          and on (site)
+          max by (site) (airflow_b1_lineage_outbox_pending{site="jammy-b"}) > 0
+        labels: {severity: warning, area: pipeline}
+        annotations:
+          summary: "B1 settlement lineage delivery delayed / {{ $labels.site }}"
+          description: "The oldest verified settlement lineage event has been pending for more than 30 minutes."

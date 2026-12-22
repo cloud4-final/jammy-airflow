@@ -13,6 +13,7 @@ from airflow.sdk.exceptions import AirflowFailException
 from jammy_b1_settlement.archive_reader import settlement_archive_reader
 from jammy_b1_settlement.history_store import read_archived_history
 from jammy_b1_settlement.inputs import read_history, sealed_metering
+from jammy_b1_settlement.lineage_outbox import enabled_path, enqueue
 from jammy_b1_settlement.settlement import Blocked, Retryable, WindowRequest, canonical_json, reconcile
 from jammy_b1_settlement.store import save_result
 
@@ -108,6 +109,13 @@ def b1_settlement():
         context["b1_input_id"] = result["input_id"]
         with task_failure_policy(context):
             inserted = save_result(result, snapshot["supersedes_input_id"], context["run_id"])
+        try:
+            outbox = enabled_path()
+            if outbox is not None:
+                enqueue(outbox, result)
+        except Exception as error:
+            # The settlement already committed. Keep its existing outcome and report the queue failure.
+            logger.warning("B1_LINEAGE_ENQUEUE_FAILED input_id=%s error_type=%s", result["input_id"], type(error).__name__)
         summary = {
             "input_id": result["input_id"],
             "decision": result["decision"],

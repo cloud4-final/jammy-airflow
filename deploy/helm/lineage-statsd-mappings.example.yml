@@ -1,0 +1,9 @@
+# Append these mappings ahead of the generic ones in the Airflow StatsD exporter.
+# The example assumes the Airflow StatsD prefix is "airflow".
+mappings:
+  - match: "airflow.b1_lineage_outbox_pending"
+    name: "airflow_b1_lineage_outbox_pending"
+    ttl: 15m
+  - match: "airflow.b1_lineage_outbox_oldest_seconds"
+    name: "airflow_b1_lineage_outbox_oldest_seconds"
+    ttl: 15m
