@@ -39,7 +39,9 @@ jobs:
 
       - name: Build the Linux amd64 image
         run: |
+          docker buildx create --driver docker-container --name airflow-release --use
           docker buildx build --load --platform linux/amd64 \
+            --provenance=false --sbom=false \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             --tag "${IMAGE}:sha-${GITHUB_SHA}" .
@@ -71,7 +73,17 @@ jobs:
         run: |
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           image_tag="${IMAGE}:sha-${GITHUB_SHA}"
-          docker push "$image_tag"
+          tested_config="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+          docker buildx build --push --platform linux/amd64 \
+            --provenance=false --sbom=false \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$image_tag" .
+          registry_config="$(docker buildx imagetools inspect --raw "$image_tag" | jq -er '.config.digest')"
+          if [[ "$tested_config" != "$registry_config" ]]; then
+            printf 'Published image config differs from the tested image\n' >&2
+            exit 1
+          fi
           digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$image_tag")"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             printf 'Invalid registry digest for %s: %s\n' "$image_tag" "$digest" >&2
