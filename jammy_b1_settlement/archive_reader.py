@@ -1,4 +1,4 @@
-"""Route approved B archive hours to S3 and keep existing Garage reads."""
+"""Route approved B solar archive objects to S3 and preserve Garage reads."""
 
 import os
 
@@ -7,6 +7,17 @@ from jammy_b1_settlement.settlement import Blocked, Retryable, archive_hour
 
 
 B_AWS_ROOT = "jammy-meter/jammy-b/raw/"
+B_SOLAR_ARCHIVE = B_AWS_ROOT + "profile=solar/"
+
+
+def b_solar_hour(key):
+    if not key.startswith(B_SOLAR_ARCHIVE) or key[len(B_SOLAR_ARCHIVE):].count("/") != 2:
+        return False
+    try:
+        archive_hour(key)
+    except ValueError:
+        return False
+    return True
 
 
 def aws_s3_client():
@@ -55,21 +66,18 @@ def aws_archive_reader():
 
     scopes = frozenset(required_env("B1_AWS_ARCHIVE_PREFIX").split(","))
     bucket = required_env("B1_AWS_ARCHIVE_BUCKET")
-    try:
-        for scope in scopes:
-            if not scope.startswith(B_AWS_ROOT + "profile=solar/"):
-                raise ValueError("expected a B solar archive hour")
-            if scope.removeprefix(B_AWS_ROOT).count("/") != 3 or not scope.endswith("/"):
-                raise ValueError("expected a B solar archive hour")
-            archive_hour(scope + "_SEALED-scope.json")
-    except ValueError:
-        raise Blocked("aws_archive_scope", "Configure exact B AWS archive hours") from None
+    allow_b_solar_hours = scopes == {B_SOLAR_ARCHIVE}
+    if not allow_b_solar_hours and not all(
+        scope.endswith("/") and b_solar_hour(scope + "_SEALED-scope.json") for scope in scopes
+    ):
+        raise Blocked("aws_archive_scope", "Configure exact B AWS archive hours or the B solar archive root")
     client = None
 
     def read(key, limit):
         nonlocal client
         parent, _, name = key.rpartition("/")
-        if parent + "/" not in scopes or name in ("", ".", ".."):
+        allowed = b_solar_hour(key) if allow_b_solar_hours else parent + "/" in scopes
+        if not allowed or name in ("", ".", ".."):
             raise Blocked("aws_archive_scope", "B archive object is outside the configured S3 hours")
         try:
             if client is None:
