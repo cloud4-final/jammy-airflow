@@ -13,6 +13,7 @@ REGION = "ap-northeast-2"
 ROLE_NAME = "jammy-airflow-reader-b1"
 CERTIFICATE_VOLUME = "aws-archive-reader"
 ARCHIVE_PREFIX_ENV = "B1_AWS_ARCHIVE_PREFIX"
+B_SOLAR_ARCHIVE = "jammy-meter/jammy-b/raw/profile=solar/"
 
 
 def typed_digest(value):
@@ -25,7 +26,7 @@ def archive_prefix(hour):
     if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}", hour):
         raise ValueError("archive hour must be YYYY-MM-DDTHH in UTC")
     datetime.strptime(hour, "%Y-%m-%dT%H")
-    return f"jammy-meter/jammy-b/raw/profile=solar/dt={hour[:10]}/hour={hour[11:]}/"
+    return f"{B_SOLAR_ARCHIVE}dt={hour[:10]}/hour={hour[11:]}/"
 
 
 def archive_scope(hours):
@@ -49,16 +50,16 @@ def add_named(existing, new_items, field):
     return list(indexed.values())
 
 
-def archive_env(existing, expected_hours, target_hours):
-    target = {"name": ARCHIVE_PREFIX_ENV, "value": archive_scope(target_hours)}
+def archive_env(existing, expected_scope, target_scope):
+    target = {"name": ARCHIVE_PREFIX_ENV, "value": target_scope}
     required = [{"name": "B1_AWS_ARCHIVE_BUCKET", "value": ARCHIVE_BUCKET}]
-    if expected_hours is None:
+    if expected_scope is None:
         return add_named(existing, [*required, target], "scheduler.env")
 
-    expected = {"name": ARCHIVE_PREFIX_ENV, "value": archive_scope(expected_hours)}
+    expected = {"name": ARCHIVE_PREFIX_ENV, "value": expected_scope}
     entries = add_named(existing, required, "scheduler.env")
     if expected not in entries:
-        raise ValueError("deployed B archive hours do not match --expected-archive-hour")
+        raise ValueError("deployed B archive hours do not match --expected-archive-hour or --expected-all-b-solar-hours")
     return [target if item == expected else item for item in entries]
 
 
@@ -116,13 +117,20 @@ def build_overlay(values, args):
         "volumeMounts": [{"name": CERTIFICATE_VOLUME, "mountPath": "/cert", "readOnly": True}],
     }
 
+    target_scope = archive_scope(args.archive_hour) if args.archive_hour else B_SOLAR_ARCHIVE
+    expected_scope = None
+    if args.expected_archive_hour:
+        expected_scope = archive_scope(args.expected_archive_hour)
+    elif args.expected_all_b_solar_hours:
+        expected_scope = B_SOLAR_ARCHIVE
+
     return {
         "images": {
             "airflow": {"repository": AIRFLOW_REPOSITORY, "digest": args.airflow_digest},
         },
         "scheduler": {
             "env": archive_env(
-                scheduler.get("env", []), args.expected_archive_hour, args.archive_hour
+                scheduler.get("env", []), expected_scope, target_scope
             ),
             "extraVolumes": add_named(
                 scheduler.get("extraVolumes", []), [volume], "scheduler.extraVolumes"
@@ -139,11 +147,15 @@ def build_overlay(values, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("current_values", type=argparse.FileType("r", encoding="utf-8"))
-    parser.add_argument("--archive-hour", required=True, action="append", help="approved UTC hour; repeat to set several")
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument("--archive-hour", action="append", help="approved UTC hour; repeat to set several")
+    scope.add_argument("--all-b-solar-hours", action="store_true", help="allow UTC hours under the fixed B solar archive root")
+    expected_scope = parser.add_mutually_exclusive_group()
+    expected_scope.add_argument(
         "--expected-archive-hour", action="append",
         help="existing approved UTC hour to replace; repeat for every currently installed hour",
     )
+    expected_scope.add_argument("--expected-all-b-solar-hours", action="store_true")
     parser.add_argument("--airflow-digest", required=True, type=typed_digest)
     parser.add_argument("--helper-digest", required=True, type=typed_digest)
     parser.add_argument("--trust-anchor-arn", required=True)

@@ -1,7 +1,7 @@
 import unittest
 from types import SimpleNamespace
 
-from tools.render_b1_archive_upgrade import build_overlay
+from tools.render_b1_archive_upgrade import B_SOLAR_ARCHIVE, build_overlay
 
 
 class B1ArchiveRolloutTest(unittest.TestCase):
@@ -9,6 +9,7 @@ class B1ArchiveRolloutTest(unittest.TestCase):
         self.args = SimpleNamespace(
             archive_hour=["2026-12-19T03"],
             expected_archive_hour=None,
+            expected_all_b_solar_hours=False,
             airflow_digest="sha256:" + "a" * 64,
             helper_digest="sha256:" + "b" * 64,
             role_arn="arn:aws:iam::000000000000:role/jammy-airflow-reader-b1",
@@ -101,3 +102,18 @@ class B1ArchiveRolloutTest(unittest.TestCase):
         self.args.archive_hour = ["2026-12-19T24"]
         with self.assertRaises(ValueError):
             build_overlay({"executor": "LocalExecutor"}, self.args)
+
+    def test_enabling_solar_scope_preserves_other_settings_and_can_be_reverted(self):
+        base = {"executor": "LocalExecutor"}
+        previous = build_overlay(base, self.args)
+        self.args.expected_archive_hour = self.args.archive_hour
+        self.args.archive_hour = None
+        expanded = build_overlay({**base, **previous}, self.args)
+        self.assertEqual(expanded["scheduler"]["env"][-1]["value"], B_SOLAR_ARCHIVE)
+        self.assertEqual(expanded["scheduler"]["extraInitContainers"], previous["scheduler"]["extraInitContainers"])
+        self.args.archive_hour = self.args.expected_archive_hour
+        self.args.expected_archive_hour = None
+        self.args.expected_all_b_solar_hours = True
+        with self.assertRaisesRegex(ValueError, "deployed B archive hours do not match"):
+            build_overlay({**base, **previous}, self.args)
+        self.assertEqual(build_overlay({**base, **expanded}, self.args), previous)

@@ -29,6 +29,8 @@ helm upgrade airflow-b1 apache-airflow/airflow --version 1.22.0 \
 
 실제 AWS 읽기 정책이 새 시험 시간의 B 경로에 적용된 것을 확인합니다. 기존 Helm 값을 새로 읽고, 목표 시간마다 `--archive-hour YYYY-MM-DDTHH`를 한 번씩 지정합니다. 설치된 시간이 있다면 현재 시간마다 `--expected-archive-hour YYYY-MM-DDTHH`를 한 번씩 추가합니다. 같은 값은 합쳐지고 시간순으로 정렬됩니다. 현재 전체 목록을 확인한 뒤 환경변수 `B1_AWS_ARCHIVE_PREFIX` 한 개를 갱신합니다. 한 시간은 이전과 같은 경로 문자열을 쓰며, 여러 시간은 쉼표로 구분합니다. 이 옵션은 IAM 정책을 바꾸지 않습니다.
 
+전용 역할로 새 B 시간대의 객체를 읽을 수 있음을 확인한 뒤에는 `--all-b-solar-hours`를 사용할 수 있습니다. 승인된 B 태양광 경로 아래의 `dt=YYYY-MM-DD/hour=HH/파일`만 읽습니다. 기존 시간 목록에서 전환할 때는 현재 시간을 모두 `--expected-archive-hour`로 지정합니다. 시간 목록으로 되돌릴 때는 `--expected-all-b-solar-hours`와 복구할 `--archive-hour` 값을 사용합니다. 정산에 사용할 봉인 목록과 봉인 내용 검증은 기존과 같습니다.
+
 배포 전 승인된 각 시간의 봉인·manifest·Parquet 경로와 목록 밖의 인접 시간 경로를 각각 대조합니다. 시험 지시 유효 구간이 걸치는 UTC 시간은 모두 준비합니다. 원복 후보는 직전 Helm revision이며, 이전 AWS 범위의 읽기는 되돌린 뒤 기존 IAM 적용 상태와 함께 확인합니다.
 
 ## 통과·원복 기준

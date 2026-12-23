@@ -8,7 +8,7 @@ from botocore.exceptions import ClientError
 from botocore.utils import InstanceMetadataFetcher
 
 from jammy_b1_settlement.archive_reader import (
-    aws_archive_reader, aws_s3_client, settlement_archive_reader,
+    B_SOLAR_ARCHIVE, aws_archive_reader, aws_s3_client, settlement_archive_reader,
 )
 from jammy_b1_settlement.settlement import Blocked, Retryable
 
@@ -43,6 +43,33 @@ class SettlementArchiveReaderTests(unittest.TestCase):
 
     @patch.dict(os.environ, {**CONFIG, "B1_AWS_ARCHIVE_PREFIX": "jammy-meter/jammy-b/raw/"}, clear=True)
     def test_rejects_broad_configuration(self):
+        with self.assertRaisesRegex(Blocked, "exact B AWS archive hours"):
+            aws_archive_reader()
+
+    @patch.dict(os.environ, {**CONFIG, "B1_AWS_ARCHIVE_PREFIX": B_SOLAR_ARCHIVE}, clear=True)
+    @patch("jammy_b1_settlement.archive_reader.aws_s3_client")
+    def test_solar_root_allows_future_hours_but_no_other_archive(self, client):
+        get_object = client.return_value.get_object
+        get_object.side_effect = lambda **_: {"ContentLength": 3, "Body": BytesIO(b"abc")}
+        read = aws_archive_reader()
+        future = KEY.replace("2026-12-19/hour=03", "2027-01-01/hour=00")
+        for key in (KEY, future):
+            self.assertEqual(read(key, 10), b"abc")
+            get_object.assert_called_with(Bucket=CONFIG["B1_AWS_ARCHIVE_BUCKET"], Key=key)
+        for key in (
+            KEY.replace("jammy-b", "jammy-a"),
+            KEY.replace("profile=solar", "profile=ess"),
+            KEY.replace("/raw/", "/raw-late/"),
+            KEY.replace("2026-12-19", "2026-02-30"),
+            KEY.replace("hour=03", "hour=24"),
+            PREFIX + "nested/file.parquet", PREFIX + ".", B_SOLAR_ARCHIVE + "file.parquet",
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(Blocked, "outside the configured"):
+                read(key, 10)
+        self.assertEqual(get_object.call_count, 2)
+
+    @patch.dict(os.environ, {**CONFIG, "B1_AWS_ARCHIVE_PREFIX": f"{B_SOLAR_ARCHIVE},{PREFIX}"}, clear=True)
+    def test_rejects_mixed_root_and_explicit_hours(self):
         with self.assertRaisesRegex(Blocked, "exact B AWS archive hours"):
             aws_archive_reader()
 
