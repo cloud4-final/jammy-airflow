@@ -42,8 +42,9 @@ spec:
                   cutoff="$(python -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=14)).replace(microsecond=0).isoformat())')"
                   exec airflow db clean \
                     --clean-before-timestamp "$cutoff" \
-                    --tables dag_run,task_instance,log,job \
-                    --skip-archive --batch-size 500 --error-on-cleanup-failure -y
+                    --tables dag_run,task_instance,log \
+                    --dag-ids b1_replay_smoke_939f1edbe9a4 \
+                    --batch-size 500 --error-on-cleanup-failure -y
               env:
                 - name: AIRFLOW__DATABASE__SQL_ALCHEMY_CONN
                   valueFrom:
