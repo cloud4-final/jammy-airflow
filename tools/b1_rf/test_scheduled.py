@@ -4,11 +4,18 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from export_b1_input import observations
-from predict_live import at_hour
+from predict_live import at_hour, scheduled_target
 from run_scheduled import load_input
 
 
 class ScheduledInputTests(unittest.TestCase):
+    def test_first_target_is_eight_in_seoul(self):
+        exporter = at_hour("2026-12-25T22:00:00+00:00") + timedelta(minutes=35)
+        worker = exporter + timedelta(minutes=15)
+        target = at_hour("2026-12-26T08:00:00+09:00")
+        self.assertEqual(scheduled_target(exporter), target)
+        self.assertEqual(scheduled_target(worker), target)
+
     def test_hourly_export_requires_complete_window(self):
         target = at_hour("2026-12-25T09:00:00+09:00")
         rows = [

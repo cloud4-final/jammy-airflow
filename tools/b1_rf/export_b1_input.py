@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from predict_live import at_hour, KST
+from predict_live import at_hour, KST, scheduled_target
 
 
 QUERY = """
@@ -82,7 +82,7 @@ def main():
     args = parser.parse_args()
     now = datetime.now(KST)
     if args.target is None:
-        args.target = now.replace(hour=9, minute=0, second=0, microsecond=0)
+        args.target = scheduled_target(now)
     if not args.prepare_only and (args.target.date() != now.date() or now >= args.target):
         raise SystemExit("The scheduled target is outside its publication window")
     payload = prepare(args)
