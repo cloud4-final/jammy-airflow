@@ -1,11 +1,11 @@
 """Write the scheduled forecast only when the delivered input matches its slot."""
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 
-from predict_live import KST, at_hour, predict, write_once
+from predict_live import KST, at_hour, predict, scheduled_target, write_once
 
 
 def load_input(folder, target):
@@ -27,8 +27,8 @@ def main():
     parser.add_argument("--target", type=at_hour)
     args = parser.parse_args()
     now = datetime.now(KST)
-    target = args.target or now.replace(hour=9, minute=0, second=0, microsecond=0)
-    if args.target is None and not 8 <= now.hour < 9:
+    target = args.target or scheduled_target(now)
+    if args.target is None and not target - timedelta(hours=1) <= now < target:
         raise SystemExit("Scheduled forecast missed its publication window")
     try:
         observations = load_input(args.input, target)

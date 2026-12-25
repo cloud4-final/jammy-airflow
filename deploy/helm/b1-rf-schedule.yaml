@@ -32,7 +32,7 @@ metadata:
   name: b1-rf-forecast
   namespace: jammy-model
 spec:
-  schedule: "50 8 * * *"
+  schedule: "50 7 * * *"
   timeZone: Asia/Seoul
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 240

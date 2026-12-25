@@ -18,6 +18,11 @@ from forest import predict_forest
 
 KST = timezone(timedelta(hours=9))
 HISTORY = 24
+FIRST_FORECAST_HOUR = 8
+
+
+def scheduled_target(now):
+    return now.astimezone(KST).replace(hour=FIRST_FORECAST_HOUR, minute=0, second=0, microsecond=0)
 
 
 def at_hour(value):
@@ -67,7 +72,7 @@ def predict(bundle_path, expected_sha, observation_path, target, model_name):
         raise ValueError("Model bundle SHA-256 mismatch")
     bundle = json.loads(gzip.decompress(model_payload))
     lag = bundle["lag_hours"]
-    if lag not in (1, 2) or not 8 <= target.hour < 18:
+    if lag not in (1, 2) or not FIRST_FORECAST_HOUR <= target.hour < 18:
         raise ValueError("Forecast target is outside the trained daylight hours or lag")
     observation_payload = observation_path.read_bytes()
     units = list(inputs(observation_payload, target, lag))
