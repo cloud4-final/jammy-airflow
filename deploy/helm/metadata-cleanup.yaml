@@ -8,7 +8,7 @@ metadata:
 spec:
   schedule: "0 4 * * *"
   timeZone: Asia/Seoul
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   startingDeadlineSeconds: 900
   successfulJobsHistoryLimit: 1
@@ -40,9 +40,10 @@ spec:
               args:
                 - |
                   cutoff="$(python -c 'from datetime import datetime, timedelta, timezone; print((datetime.now(timezone.utc) - timedelta(days=14)).replace(microsecond=0).isoformat())')"
+                  # Retain DAG/task rows and their dependent evidence; only archive leaf tables.
                   exec airflow db clean \
                     --clean-before-timestamp "$cutoff" \
-                    --tables dag_run,task_instance,log \
+                    --tables log,xcom \
                     --dag-ids b1_replay_smoke_939f1edbe9a4 \
                     --batch-size 500 --error-on-cleanup-failure -y
               env:
