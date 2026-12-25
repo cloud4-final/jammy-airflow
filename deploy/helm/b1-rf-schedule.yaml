@@ -69,9 +69,9 @@ spec:
                 - --input
                 - /forecast-input
                 - --bundle
-                - /forecast-model/forest-batch.json.gz
+                - /forecast-model/rf-20261225T173657Z.json.gz
                 - --model-sha
-                - af87106fc4ccd628d979a1b1bc183b5868302e1917025b0aa71a552b61cf9788
+                - e8e1ff41578a3274aec89093d66560ed5bdd8e47ac346354eab6687e89336f60
                 - --output
                 - /forecast-output
               resources:
