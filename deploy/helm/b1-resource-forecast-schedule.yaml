@@ -1,0 +1,90 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: b1-resource-forecast-offline
+  namespace: jammy-model
+spec:
+  podSelector:
+    matchLabels:
+      app: b1-resource-forecast
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: b1-resource-forecast
+  namespace: jammy-model
+spec:
+  schedule: "52 7 * * *"
+  timeZone: Asia/Seoul
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 180
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 60
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: b1-resource-forecast
+        spec:
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          nodeSelector:
+            kubernetes.io/hostname: app-b1
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 50000
+            fsGroup: 0
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: reference-forecast
+              image: ghcr.io/cloud4-final/jammy-airflow@sha256:3fa9c12e3a9e1767e835ae759ecc803e1f2a8a2edd08b4a139b7f84592633ea3
+              imagePullPolicy: IfNotPresent
+              command: [python, -B, /resource-program/resource_forecast.py]
+              args: [--input, /resource-input/observations.json, --output, /forecast-output/resource-reference]
+              env:
+                - name: PYTHONPATH
+                  value: /opt/b1-rf
+              resources:
+                requests:
+                  cpu: 20m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: pv-program
+                  mountPath: /opt/b1-rf
+                  readOnly: true
+                - name: resource-program
+                  mountPath: /resource-program
+                  readOnly: true
+                - name: resource-input
+                  mountPath: /resource-input
+                  readOnly: true
+                - name: data
+                  mountPath: /forecast-output
+                  subPath: forecasts
+          volumes:
+            - name: pv-program
+              configMap:
+                name: b1-rf-program
+            - name: resource-program
+              configMap:
+                name: b1-resource-forecast-program
+            - name: resource-input
+              configMap:
+                name: b1-resource-hourly-input
+                optional: true
+            - name: data
+              persistentVolumeClaim:
+                claimName: b1-rf-data
