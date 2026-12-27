@@ -104,13 +104,34 @@ def publish_completed(state, archive, now, baselines=journal_baselines, since=No
             print(f"published {key}", flush=True)
 
 
+class ReceiptExport:
+    def __init__(self):
+        self.documents = {}
+
+    def keys(self, prefix):
+        return []
+
+    def put_once(self, key, data):
+        self.documents[key] = json.loads(data)
+        return True
+
+
 def main():
+    from contextlib import redirect_stdout
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=Path.home() / ".local/state/jammy-virtual-ess")
     parser.add_argument("--since", type=parse_time, help="Manually include older receipts still present in the journal")
+    parser.add_argument("--stdout", action="store_true", help="Export completed receipts over a read-only SSH command")
     args = parser.parse_args()
-    publish_completed(args.state_dir, Archive(os.environ["B1_VIRTUAL_RECEIPT_BUCKET"]),
-                      datetime.now(timezone.utc), since=args.since)
+    now = datetime.now(timezone.utc)
+    if args.stdout:
+        archive = ReceiptExport()
+        with redirect_stdout(sys.stderr):
+            publish_completed(args.state_dir, archive, now, since=args.since)
+        print(json.dumps(archive.documents, sort_keys=True, allow_nan=False))
+    else:
+        publish_completed(args.state_dir, Archive(os.environ["B1_VIRTUAL_RECEIPT_BUCKET"]), now, since=args.since)
 
 
 if __name__ == "__main__":

@@ -7,12 +7,13 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from jammy_b1_settlement.settlement import Retryable
-from jammy_b1_settlement.virtual_closeout import archive_hours, reconcile_completed
+from jammy_b1_settlement.virtual_closeout import archive_hours, import_completed_receipts, reconcile_completed
 from jammy_b1_settlement.virtual_metering import ASSETS, digest, ess_message
 
 
@@ -110,6 +111,13 @@ class VirtualCloseoutTest(unittest.TestCase):
             exporter.publish_completed(state, receipts, end + timedelta(seconds=1), baselines)
             exporter.publish_completed(state, receipts, end + timedelta(seconds=1), baselines)
             self.assertEqual(receipts.writes, 2)
+        imported = MemoryArchive()
+        stream = json.dumps({key: json.loads(value) for key, value in receipts.objects.items()}).encode()
+        with patch("jammy_b1_settlement.virtual_closeout.run") as ssh:
+            ssh.return_value.stdout = stream
+            self.assertEqual(import_completed_receipts(imported, "/mounted/ssh"), 2)
+            self.assertEqual(import_completed_receipts(imported, "/mounted/ssh"), 0)
+        self.assertEqual(imported.objects, receipts.objects)
         for profile in ASSETS:
             archived_fixture(metering, profile, BASE, end)
         missing = next(key for key in metering.objects if "profile=ess/" in key and "/hour=08/_SEALED-" in key)

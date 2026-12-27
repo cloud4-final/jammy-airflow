@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import re
+from subprocess import DEVNULL, CalledProcessError, TimeoutExpired, run
 
 from jammy_b1_settlement.settlement import Blocked, Retryable
 from jammy_b1_settlement.virtual_metering import (
@@ -12,6 +13,7 @@ from jammy_b1_settlement.virtual_metering import (
 
 
 MAX_DOCUMENT = 262144
+MAX_EXPORT_BYTES = 4 * 1024 * 1024
 LOOKBACK = timedelta(days=2)
 KEY_PREFIX = f"virtual-settlement/v1/{TENANT}/"
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
@@ -27,6 +29,38 @@ def document_key(profile, receipt):
     if profile not in ASSETS or not isinstance(identifier, str) or not IDENTIFIER.fullmatch(identifier):
         raise ValueError("Invalid virtual settlement instruction key")
     return f'{KEY_PREFIX}{parse_time(receipt["end"]):%Y-%m-%d}/{profile}/{identifier}.json'
+
+
+def import_completed_receipts(archive, ssh_config):
+    try:
+        response = run(["ssh", "-F", ssh_config, "-T", "jammy-virtual-receipts"],
+                       stdin=DEVNULL, capture_output=True, timeout=45, check=True)
+    except (OSError, CalledProcessError, TimeoutExpired):
+        raise Retryable("virtual_receipt_source_unavailable", "The read-only receipt source did not respond") from None
+    if len(response.stdout) > MAX_EXPORT_BYTES:
+        raise Blocked("virtual_receipt_export_size", "Receipt export exceeds the size limit")
+    try:
+        documents = json.loads(response.stdout)
+        if not isinstance(documents, dict):
+            raise ValueError("Expected receipt map")
+        existing = set(archive.keys(KEY_PREFIX))
+        saved = 0
+        for key, document in documents.items():
+            profile, receipt = document["profile"], document["receipt"]
+            if document_key(profile, receipt) != key or type(document["schema_version"]) is not int:
+                raise ValueError("Receipt key does not match its evidence")
+            if document["schema_version"] != 1 or receipt["status"] != "completed" or not receipt.get("finished_at"):
+                raise ValueError("Receipt is not a completed virtual dispatch")
+            validated_window(profile, receipt)
+            if key in existing:
+                continue
+            data = canonical_bytes(document)
+            if len(data) > MAX_DOCUMENT:
+                raise ValueError("Receipt exceeds the size limit")
+            saved += archive.put_once(key, data)
+        return saved
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+        raise Blocked("invalid_virtual_receipt_export", f"Invalid receipt export: {type(error).__name__}") from None
 
 
 def reconcile_completed(receipts, metering, reports, observe, now=None):
