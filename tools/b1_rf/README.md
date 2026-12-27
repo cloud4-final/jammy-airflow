@@ -17,9 +17,9 @@ docker run --rm --network none \
 
 ## B1 예약 실행
 
-KST 07:35와 07:45에 iMac에서 `export_b1_input.py`가 기존 읽기 전용 SSH 경로로 A 주 DB의 시간별 계량을 조회한다. 운영 자산 대장에서 확인해 둔 용량을 적용하며, 모든 설비에 24시간치 60분 계량이 있을 때만 `jammy-model/b1-rf-hourly-input`을 갱신한다. 용량 목록은 배포 환경에서 관리한다.
+KST 07~16시 매시 35분과 45분에 iMac에서 `export_b1_input.py`가 기존 읽기 전용 SSH 경로로 A 주 DB의 시간별 계량을 조회한다. `local.jammy.b1-rf-input` LaunchAgent의 `StartCalendarInterval` 각 항목에 해당 `Hour`와 `Minute`를 설정한다. 운영 자산 대장에서 확인해 둔 용량을 적용하며, 모든 설비에 24시간치 60분 계량이 있을 때 `jammy-model/b1-rf-hourly-input`을 갱신한다. 용량 목록은 배포 환경에서 관리한다.
 
-`deploy/helm/b1-rf-schedule.yaml`의 CronJob은 KST 07:50에 B1에서 모델의 가장 이른 지원 시각인 08:00 목표의 참고 예측을 생성한다. B1 Pod에서 A DB로 직접 로그인하지 않고 실행에 네트워크를 사용하지 않는다. 새 입력이 빠지거나 날짜가 다르면 실패 이유를 남기고 기존 결과를 유지한다. 현재 B1에 저장된 Airflow 이미지를 실행 기반으로 사용하고, 이 디렉터리의 `forest.py`, `predict_live.py`, `run_scheduled.py`를 `b1-rf-program` ConfigMap으로 같은 버전에서 반입한다. 모델은 전용 PVC의 `model` 디렉터리, 결과는 `forecasts` 디렉터리에 둔다.
+`deploy/helm/b1-rf-schedule.yaml`의 CronJob은 KST 07~16시 매시 50분에 B1에서 실행한다. 지원하는 목표는 다음 정각인 KST 08~17시다. B1 Pod의 실행은 네트워크를 차단한다. 새 입력이 빠지거나 날짜가 다르면 실패 이유를 남기고 기존 결과를 유지한다. 현재 B1에 저장된 Airflow 이미지를 실행 기반으로 사용하고, 이 디렉터리의 `forest.py`, `predict_live.py`, `run_scheduled.py`를 `b1-rf-program` ConfigMap으로 같은 버전에서 반입한다. 모델은 전용 PVC의 `model` 디렉터리, 결과는 `forecasts` 디렉터리에 둔다.
 
 원복 시 CronJob을 중지하고 iMac 내보내기 LaunchAgent를 내린다. 기존 예측 파일과 모델은 PVC에 보존한다.
 
