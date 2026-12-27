@@ -15,3 +15,8 @@ python -m unittest discover -s tools/lineage -p 'test_*.py'
 ```
 
 운영 확인은 기존 정산의 중복 0, 재연결 뒤 누락 등록, 새 실제 정산의 1분 이내 표시다. 원복은 수신기를 중지한 뒤 `rollback-notification.sql`로 트리거와 읽기 권한을 제거한다.
+## B1 최종 실패 계보 전달
+
+`sql/b1_settlement_incident_outbox.sql`을 기존 B1 결과 DB에 적용할 때 현재 쓰기 계정과 소유자의 이름을 `settlement_writer`, `settlement_owner`에 넘긴다. 정산 DAG 실행 환경의 `B1_SETTLEMENT_INCIDENT_OUTBOX=1`을 설정한다. 최종 실패만 별도 대기열에 적재하고, `write_result`의 동일 실행에서 계산된 ID만 포함한다. 입력이 계산되기 전에 실패하면 ID를 비운다. 결과 DB가 응답하지 않는 동안은 대기열 쓰기가 실패할 수 있으며 기존 실패 로그와 알림을 사용한다.
+
+계보 릴레이는 기존 B1 읽기 역할로 대기열을 읽는다. `B1_INCIDENT_FORWARD_PORT`를 기존 관측 수신기 루프백으로 연결한 iMac의 SSH 로컬 포트로 지정하고, 수신기와 같은 전용 발신 자격을 `~/.local/share/jammy-lineage/config/incident-publisher`에 소유자 전용 파일로 둔다. 전송 성공 후에만 로컬 체크포인트를 갱신한다. `B1_INCIDENT_FORWARD_PORT`를 제거하면 계보 등록만 계속한다.
