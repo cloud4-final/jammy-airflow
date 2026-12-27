@@ -1,0 +1,12 @@
+# B1 automatic initial solar settlement
+
+The new DAG polls an approved plan mounted read-only in the scheduler and task environment. It resolves control event references from the archived B1 database and reuses the existing solar archive verifier and settlement writer. It waits for closed archive hours, valid ACKs, verified hashes and complete metering. Existing results and corrections remain under the current versioning rules.
+
+## Enable and verify
+
+1. Register each field meter from an approved asset mapping that identifies the meter, associated VPP asset and the source of the mapping. Supply its reference in the plan only after checking the live meter. Use the same asset ID as the archived `routing_key`.
+2. Mount the approved, bounded JSON as a read-only file and set `B1_AUTOMATIC_SETTLEMENT_PLAN` to its path. The root fields are `schema_version` (1), `assets` (object keyed by verified asset ID) and `windows` (list of up to 20 approved initial windows). Each asset has `profile` set to `solar`, `source` set to `field_meter` and a nonempty `metering_reference` identifying the mapping evidence. Each window uses the existing `WindowRequest` fields for `instruction_id`, `asset_id`, `hour`, `seal_keys`, `baseline_kw`, `baseline_reference` and `sample_period_seconds`. Control references and their source are derived from B1. A correction or supplement belongs in the existing explicitly approved replay path.
+3. Confirm that the existing B1 reader has access to the approved archive and that the history and settlement tables already grant their existing read and write privileges. Unpause `b1_automatic_settlement` after reviewing the plan. The DAG schedules one scan every five minutes with catchup disabled. Check task logs for `saved`, `existing_result` or why a window is waiting. A blocked configuration or integrity conflict raises a task failure.
+4. First use a verified field window whose result can be reviewed. Check the expected result, confirm the next scan adds zero rows, and compare the original archive and ACK. Pause the automatic DAG to stop scheduling. Existing immutable results remain available.
+
+The plan is the interface for an approved input publisher or a GitOps-reviewed initial list. Existing records do not provide a production publisher for field plans, a field ESS meter mapping or a data-center work-to-meter mapping. ESS and data-center virtual scripts are separate. A real ESS or data-center calculation needs a verified metering and command evidence contract for that asset before enrollment.
