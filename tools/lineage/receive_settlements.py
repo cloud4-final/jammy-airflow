@@ -1,5 +1,6 @@
 """Read committed B1 output and add only missing input identities to the iMac catalog."""
 from contextlib import closing
+from http.client import HTTPException
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import psycopg
 
 
 from catalog_client import Catalog, PIPELINE_SERVICE
+from incident_relay import IncidentRelay
 from register_b1_settlements import register
 
 DIRECTORY = Path.home() / ".local/share/jammy-lineage"
@@ -68,7 +70,7 @@ def process_candidate(connection, checkpoint, deliver, identifier):
         return False
 
 
-def serve(dsn, deliver):
+def serve(dsn, deliver, incident_relay=None):
     with closing(sqlite3.connect(DIRECTORY / "config/registered.sqlite")) as checkpoint:
         with checkpoint:
             checkpoint.execute("CREATE TABLE IF NOT EXISTS delivered(input_id TEXT PRIMARY KEY)")
@@ -84,6 +86,11 @@ def serve(dsn, deliver):
             complete = reconcile(connection, checkpoint, deliver)
             next_scan = time.monotonic() + (DAILY_SECONDS if complete else RETRY_SECONDS)
             while True:
+                if incident_relay is not None:
+                    try:
+                        incident_relay.flush(connection, checkpoint)
+                    except (HTTPException, OSError, ValueError, psycopg.Error, sqlite3.Error) as error:
+                        print(f"B1 incident publication deferred: {type(error).__name__}", file=sys.stderr, flush=True)
                 notifications = list(connection.notifies(timeout=POLL_SECONDS, stop_after=1))
                 for notice in notifications:
                     if not process_candidate(connection, checkpoint, deliver, notice.payload):
@@ -115,7 +122,9 @@ def main():
             raise ValueError("settlement has no verified archive inputs")
         register(login(), row, service, pipeline)
     os.umask(0o077)
-    serve(dsn, deliver)
+    port = os.getenv("B1_INCIDENT_FORWARD_PORT")
+    relay = IncidentRelay(int(port), DIRECTORY / "config/incident-publisher") if port else None
+    serve(dsn, deliver, relay)
 
 
 if __name__ == "__main__":

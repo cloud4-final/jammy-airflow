@@ -12,6 +12,7 @@ from airflow.sdk.exceptions import AirflowFailException
 
 from jammy_b1_settlement.archive_reader import settlement_archive_reader
 from jammy_b1_settlement.history_store import read_archived_history
+from jammy_b1_settlement.incident_delivery import actual_input_id, publish_failure
 from jammy_b1_settlement.inputs import read_history, sealed_metering
 from jammy_b1_settlement.lineage_outbox import enabled_path, enqueue
 from jammy_b1_settlement.settlement import Blocked, Retryable, WindowRequest, canonical_json, reconcile
@@ -66,6 +67,13 @@ def record_failure(context):
                 pass
         except (URLError, ValueError, OSError):
             logger.error("B1 settlement alert delivery failed; see the recorded failure for this run")
+
+    if os.environ.get("B1_SETTLEMENT_INCIDENT_OUTBOX") == "1":
+        try:
+            publish_failure(record, actual_input_id(context))
+        except Exception as error:
+            logger.error("B1 incident publication failed (%s); see the recorded failure for this run",
+                         type(error).__name__)
 
 
 retry_policy = {
