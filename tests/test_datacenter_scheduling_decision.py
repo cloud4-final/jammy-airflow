@@ -36,3 +36,13 @@ class FacilityDecisionTest(unittest.TestCase):
         self.assertEqual(result["guarded_forecast"]["changed_starts"], 27)
         self.assertEqual(result["guarded_forecast"]["versus_calibrated_fixed"]["improved_days"], 27)
         self.assertEqual(result["deadline_met_by_all_policies_days"], 28)
+
+    def test_unstable_low_load_keeps_fixed_schedule_under_move_guard(self):
+        history = [100.0] * (84 * 24)
+        for day in range(28, 84):
+            history[day * 24 + 12 + day % 2] = 80.0
+        result = benchmark(history, "previous_day", 20)
+        self.assertEqual(result["calibrated_fixed_hour"], 12)
+        self.assertGreater(result["changed_starts_vs_calibrated_fixed"], 0)
+        self.assertGreaterEqual(result["guarded_forecast"]["move_threshold_kw"], 20)
+        self.assertEqual(result["guarded_forecast"]["changed_starts"], 0)
