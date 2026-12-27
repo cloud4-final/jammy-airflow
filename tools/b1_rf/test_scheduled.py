@@ -1,14 +1,37 @@
 from datetime import timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from export_b1_input import observations
 from predict_live import at_hour, scheduled_target
-from run_scheduled import load_input
+from run_scheduled import load_input, main
 
 
 class ScheduledInputTests(unittest.TestCase):
+    def test_scheduled_forecast_uses_the_blended_model_and_keeps_an_existing_result(self):
+        target = at_hour("2026-12-27T08:00:00+09:00")
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "target.txt").write_text(target.isoformat())
+            bundle = folder / "model.gz"
+            s = "a" * 64
+            report = {"target_utc": "2026-12-26T23:00:00+00:00", "model": "rf_1m_rf_3m",
+                      "model_sha256": s, "predictions": [{"asset": "solar-a", "power_kw": 2.5}]}
+            cli = ["run", "--input", str(folder), "--bundle", str(bundle), "--model-sha", s,
+                   "--target", target.isoformat(), "--output", str(folder)]
+            with patch("sys.argv", cli), patch("run_scheduled.predict", return_value=report) as predict, patch("builtins.print"):
+                main()
+                predict.assert_called_once_with(bundle, s, folder / "observations.csv", target, "rf_1m_rf_3m")
+                result = folder / "2026-12-27T08-KST.json"
+                self.assertEqual(json.loads(result.read_text()), report)
+                result.write_text('{"model":"rf_3m"}\n')
+                with self.assertRaisesRegex(SystemExit, "Different forecast already published"):
+                    main()
+                self.assertEqual(result.read_text(), '{"model":"rf_3m"}\n')
+
     def test_first_target_is_eight_in_seoul(self):
         exporter = at_hour("2026-12-25T22:00:00+00:00") + timedelta(minutes=35)
         worker = exporter + timedelta(minutes=15)

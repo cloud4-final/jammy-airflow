@@ -4,8 +4,11 @@ import argparse
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
+from time import perf_counter
 
 from predict_live import KST, at_hour, predict, scheduled_target, write_once
+
+MODEL_NAME = "rf_1m_rf_3m"
 
 
 def load_input(folder, target):
@@ -32,13 +35,17 @@ def main():
         raise SystemExit("Scheduled forecast missed its publication window")
     try:
         observations = load_input(args.input, target)
-        report = predict(args.bundle, args.model_sha, observations, target, "rf_3m")
+        started = perf_counter()
+        report = predict(args.bundle, args.model_sha, observations, target, MODEL_NAME)
+        prediction_ms = round((perf_counter() - started) * 1000, 3)
         args.output.mkdir(exist_ok=True)
         path = args.output / (target.strftime("%Y-%m-%dT%H-KST") + ".json")
         write_once(path, (json.dumps(report, ensure_ascii=False, allow_nan=False) + "\n").encode())
     except (FileNotFoundError, ValueError) as error:
         raise SystemExit(f"B1_RF_INPUT_OR_RESULT_BLOCKED: {error}") from None
     print(json.dumps({"status": "forecast_available", "target": report["target_utc"],
+                      "model": report["model"], "model_sha256": report["model_sha256"],
+                      "predict_elapsed_ms": prediction_ms,
                       "assets": len(report["predictions"]), "file": path.name}))
 
 
