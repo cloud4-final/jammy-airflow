@@ -19,10 +19,17 @@ from forest import predict_forest
 KST = timezone(timedelta(hours=9))
 HISTORY = 24
 FIRST_FORECAST_HOUR = 8
+LAST_FORECAST_HOUR = 17
 
 
 def scheduled_target(now):
-    return now.astimezone(KST).replace(hour=FIRST_FORECAST_HOUR, minute=0, second=0, microsecond=0)
+    local = now.astimezone(KST)
+    first = local.replace(hour=FIRST_FORECAST_HOUR, minute=0, second=0, microsecond=0)
+    if local.hour < FIRST_FORECAST_HOUR:
+        return first
+    if local.hour >= LAST_FORECAST_HOUR:
+        return first + timedelta(days=1)
+    return local.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
 
 
 def at_hour(value):
@@ -61,7 +68,7 @@ def inputs(payload, target, lag):
         if missing:
             raise ValueError(f"Incomplete hourly input for {asset}: {', '.join(missing)}")
         history = [float32(observations[asset, stamp] / capacity) for stamp in hours]
-        period = [float(target.hour == hour) for hour in range(8, 18)]
+        period = [float(target.hour == hour) for hour in range(FIRST_FORECAST_HOUR, LAST_FORECAST_HOUR + 1)]
         yield asset, (history + period, capacity)
 
 
@@ -72,7 +79,7 @@ def predict(bundle_path, expected_sha, observation_path, target, model_name):
         raise ValueError("Model bundle SHA-256 mismatch")
     bundle = json.loads(gzip.decompress(model_payload))
     lag = bundle["lag_hours"]
-    if lag not in (1, 2) or not FIRST_FORECAST_HOUR <= target.hour < 18:
+    if lag not in (1, 2) or not FIRST_FORECAST_HOUR <= target.hour <= LAST_FORECAST_HOUR:
         raise ValueError("Forecast target is outside the trained daylight hours or lag")
     observation_payload = observation_path.read_bytes()
     units = list(inputs(observation_payload, target, lag))

@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,6 +38,31 @@ class ScheduledInputTests(unittest.TestCase):
         target = at_hour("2026-12-26T08:00:00+09:00")
         self.assertEqual(scheduled_target(exporter), target)
         self.assertEqual(scheduled_target(worker), target)
+        self.assertEqual(scheduled_target(exporter + timedelta(minutes=17)), target)
+
+    def test_uses_the_next_daylight_hour_at_boundaries(self):
+        for now, expected in (
+            ("2026-12-27T00:15:00+09:00", "2026-12-27T08:00:00+09:00"),
+            ("2026-12-27T07:59:59+09:00", "2026-12-27T08:00:00+09:00"),
+            ("2026-12-27T08:00:00+09:00", "2026-12-27T09:00:00+09:00"),
+            ("2026-12-27T16:50:00+09:00", "2026-12-27T17:00:00+09:00"),
+            ("2026-12-27T17:00:00+09:00", "2026-12-28T08:00:00+09:00"),
+            ("2026-12-27T23:59:59+09:00", "2026-12-28T08:00:00+09:00"),
+        ):
+            with self.subTest(now=now):
+                self.assertEqual(scheduled_target(datetime.fromisoformat(now)), at_hour(expected))
+
+    def test_missing_projection_does_not_publish(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cli = ["run", "--input", str(folder), "--bundle", str(folder / "model.gz"),
+                   "--model-sha", "a" * 64, "--output", str(folder / "output"),
+                   "--target", "2026-12-27T17:00:00+09:00"]
+            with patch("sys.argv", cli), patch("run_scheduled.predict") as predict:
+                with self.assertRaisesRegex(SystemExit, "B1_RF_INPUT_OR_RESULT_BLOCKED"):
+                    main()
+                predict.assert_not_called()
+            self.assertFalse((folder / "output").exists())
 
     def test_hourly_export_requires_complete_window(self):
         target = at_hour("2026-12-25T09:00:00+09:00")
