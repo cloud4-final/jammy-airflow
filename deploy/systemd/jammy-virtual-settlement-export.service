@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish completed JAMMY virtual dispatch receipts for B1 settlement
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/jammy-virtual-settlement/export.env
+ExecStart=/usr/bin/python3 %h/.local/share/jammy-virtual-settlement/current/scripts/export-completed-virtual-instructions.py
+TimeoutStartSec=2min
+NoNewPrivileges=true
