@@ -23,6 +23,15 @@ KST 07~16시 매시 35분과 45분에 iMac에서 `export_b1_input.py`가 기존 
 
 원복 시 CronJob을 중지하고 iMac 내보내기 LaunchAgent를 내린다. 기존 예측 파일과 모델은 PVC에 보존한다.
 
+## 5분 주기 참고 예측
+
+기존 A 읽기 연결에서 시험 자산의 마지막 완결 구간과 전날 동시간을 조회한다. `export_five_minute_input.py`는 B1의 별도 ConfigMap에 논리 시각과 분 계량을 게시한다. 5분 구간의 분마다 태양광 12개와 ESS·데이터센터 4개 표본을 확인한다. 현재 입력이 불완전하면 보류한다.
+
+1. `export_five_minute_input.py --recovery-dir <기존 경로> --prepare-only <파일>`로 입력을 확인한다.
+2. `five_minute_shadow.py <파일> --issue <KST 정렬 시각>`으로 5·15·30분 앞 결과를 확인한다.
+3. 기존 내보내기 계정으로 매시 `:00/:05/…`에 `--ssh-config`를 사용하는 짧은 입력 게시를 시험한다. `five_minute_shadow.py`를 `jammy-model/b1-five-minute-shadow-program` ConfigMap에 두고 `deploy/helm/b1-five-minute-shadow.yaml`을 적용한다.
+4. 입력과 영수증의 시각 대응을 확인한 운영 창에서 CronJob 정지를 해제한다. 매시 `:01/:06/…`에 해당 슬롯의 입력을 읽고 `short-reference/`에 예측 근거를 남긴다. 기준선 모델과 이후 계량의 비교에 사용한다.
+
 ## AWS 학습 모델 반입
 
 AWS 훈련 기록의 S3 키, VersionId, SHA-256을 받아 해당 버전만 내려받는다. 반입기는 51개 발전소의 검증 입력으로 AWS 학습 결과와 B1 CPU 예측을 대조한다. 반입 파일은 이전 릴리스와 구분해 PVC에 두며, 같은 버전의 재반입은 파일을 재사용한다.
