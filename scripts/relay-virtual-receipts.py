@@ -44,17 +44,17 @@ print(f"virtual_receipts discovered={len(documents)} new={saved}")
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tailscale", type=Path, required=True)
     parser.add_argument("--source", required=True)
     parser.add_argument("--ssh-config", type=Path, required=True)
     parser.add_argument("--b1-control", required=True)
     args = parser.parse_args()
 
     export = subprocess.run(
-        [str(args.tailscale), "ssh", args.source, shlex.join(["/usr/bin/python3", REMOTE_SOURCE, "--stdout"])],
+        ["/usr/bin/ssh", "-F", str(args.ssh_config), "-T", args.source,
+         shlex.join(["/usr/bin/python3", REMOTE_SOURCE, "--stdout"])],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60, check=True,
     ).stdout
-    if len(export) > MAX_EXPORT_BYTES or not isinstance(json.loads(export), dict):
+    if not export or len(export) > MAX_EXPORT_BYTES or not isinstance(json.loads(export), dict):
         raise ValueError("Invalid or oversized receipt export")
 
     base = 'k3s kubectl --kubeconfig="$HOME/airflow-test.kubeconfig" --request-timeout=60s -n airflow-test '

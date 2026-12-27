@@ -7,15 +7,14 @@ import os
 from airflow.sdk import dag, task
 
 from jammy_b1_settlement.inputs import required_env
-from jammy_b1_settlement.settlement import Blocked, Retryable
-from jammy_b1_settlement.virtual_closeout import import_completed_receipts, reconcile_completed
+from jammy_b1_settlement.settlement import Blocked
+from jammy_b1_settlement.virtual_closeout import reconcile_completed
 from jammy_b1_settlement.virtual_metering import Archive
 
 
 logger = logging.getLogger(__name__)
 RECEIPTS = "B1_VIRTUAL_RECEIPT_BUCKET"
 REPORTS = "B1_VIRTUAL_RESULT_BUCKET"
-SOURCE = "B1_VIRTUAL_RECEIPT_SSH_CONFIG"
 
 
 @dag(
@@ -40,18 +39,7 @@ def b1_virtual_settlement():
             log = logger.warning if status.startswith("blocked_") else logger.info
             log("B1_VIRTUAL_SETTLEMENT key=%s status=%s", key, status)
 
-        receipts = Archive(receipt_bucket)
-        relay_error = None
-        if ssh_config := os.getenv(SOURCE):
-            try:
-                count = import_completed_receipts(receipts, ssh_config)
-                logger.info("B1_VIRTUAL_RECEIPTS_IMPORTED count=%s", count)
-            except (Blocked, Retryable) as error:
-                relay_error = error
-                logger.warning("B1_VIRTUAL_RECEIPT_IMPORT status=%s", error.code)
-        reconcile_completed(receipts, Archive(meter_bucket), Archive(report_bucket), observe)
-        if relay_error is not None:
-            raise relay_error
+        reconcile_completed(Archive(receipt_bucket), Archive(meter_bucket), Archive(report_bucket), observe)
 
     settle_completed_instructions()
 
