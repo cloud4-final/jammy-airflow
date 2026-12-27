@@ -25,3 +25,14 @@ class FacilityDecisionTest(unittest.TestCase):
         self.assertEqual(revised["changed_starts_vs_calibrated_fixed"], 0)
         self.assertGreater(revised["forecast_mean_peak_kw"], original["forecast_mean_peak_kw"])
         self.assertGreater(revised["mean_remaining_peak_above_hindsight_best_kw"], 0)
+
+    def test_observed_low_load_moves_future_jobs_and_lowers_the_peak(self):
+        history = [100.0] * (84 * 24)
+        for day in range(56, 84):
+            history[day * 24 + 13] = 80.0
+        result = benchmark(history, "previous_day", 20)
+        self.assertEqual(result["calibrated_fixed_hour"], 12)
+        self.assertEqual(result["changed_starts_vs_calibrated_fixed"], 27)
+        self.assertEqual(result["guarded_forecast"]["changed_starts"], 27)
+        self.assertEqual(result["guarded_forecast"]["versus_calibrated_fixed"]["improved_days"], 27)
+        self.assertEqual(result["deadline_met_by_all_policies_days"], 28)
